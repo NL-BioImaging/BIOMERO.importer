@@ -70,6 +70,10 @@ def test_registration_renews_expired_connection_before_start(
     monkeypatch.setattr(register, "register_plate", register_plate)
     monkeypatch.setattr(register, "link_to_target", MagicMock())
     monkeypatch.setattr(importer, "ensure_import_annotations", MagicMock())
+    warm = MagicMock(side_effect=RuntimeError("thumbnail service offline"))
+    monkeypatch.setattr(module, "warm_plate_overview", warm)
+    if alive:
+        importer.config["warm_plate_overview"] = True
     result_path = tmp_path / "result.ome.zarr"
     result_path.mkdir()
 
@@ -82,8 +86,10 @@ def test_registration_renews_expired_connection_before_start(
     register_plate.assert_called_once()
     assert register_plate.call_args.args[0] is (original if alive else fresh)
     if alive:
+        warm.assert_called_once_with(original, 991, importer.logger)
         root.suConn.assert_not_called()
     else:
+        warm.assert_not_called()
         root.suConn.assert_called_once_with("requester", ttl=6000000)
         fresh.setGroupForSession.assert_called_once_with(17)
         root.suConn.return_value.__exit__.assert_called_once()
@@ -475,3 +481,17 @@ def test_post_registration_path_failure_preserves_exact_ids_not_booleans(
         assert failed[0][3] == 32
         assert 'registered Image IDs: [31, 32]' in importer.data_package['Description']
         assert importer._registered_objects
+
+
+def test_plate_overview_batches_first_field_and_continues_on_failure():
+    conn = MagicMock()
+    rows = [(module.rlong(w), module.rlong(2*w+i))
+            for w in range(1, 34) for i in (0, 1)]
+    conn.getQueryService.return_value.projection.return_value = rows
+    conn.getThumbnailSet.side_effect = [RuntimeError("unavailable"), {66: b"jpeg"}]
+    ready = module.warm_plate_overview(conn, 991, MagicMock())
+    assert ready == 1
+    assert [([item.val for item in ids], size)
+            for (ids, size), _ in conn.getThumbnailSet.call_args_list] == [
+        (list(range(2, 66, 2)), 96), ([66], 96)
+    ]

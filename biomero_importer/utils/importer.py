@@ -158,7 +158,9 @@ def warm_plate_overview(conn, plate_id, logger):
             thumbs = conn.getThumbnailSet([rlong(i) for i in batch], 96)
             ready += sum(bool(thumbs.get(i)) for i in batch)
         except Exception:
-            logger.warning("Plate %s thumbnail batch %s failed", plate_id, start, exc_info=True)
+            logger.warning(
+                "Plate %s thumbnail batch %s failed", plate_id, start, exc_info=True
+            )
     log = logger.info if ready == len(images) else logger.warning
     log("Plate %s overview thumbnails ready %s/%s", plate_id, ready, len(images))
     return ready
@@ -921,13 +923,15 @@ class DataPackageImporter:
         image_ids = [obj.getId().getValue() for obj in objs]
         is_plate = "plate" in zattrs
         if image_ids:
-            if is_plate and self.config.get("warm_plate_overview", True):
+            if is_plate and self.config.get("warm_plate_overview", False):
                 for plate_id in image_ids:
                     try:
                         warm_plate_overview(conn, plate_id, self.logger)
                     except Exception:
                         # Registration has succeeded. Never retry a plate import because of thumbnails.
-                        self.logger.warning("Plate %s thumbnail generation failed", plate_id, exc_info=True)
+                        self.logger.warning(
+                            "Plate %s thumbnail generation failed", plate_id, exc_info=True
+                        )
             self.imported = True
             self.logger.info(f'Import successfully for {logical_uri}')
         else:

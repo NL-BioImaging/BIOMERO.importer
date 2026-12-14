@@ -29,6 +29,7 @@ skip_upgrade: false
 skip_all: false
 
 use_register_zarr: true
+warm_plate_overview: false
 
 # Annotation namespace for OMERO metadata (default: "biomero.import")
 # Can be customized to maintain compatibility with existing systems
@@ -36,6 +37,18 @@ annotation_namespace: "biomero.import"
 ```
 
 **Note**: The `upload_orders_dir_name`, `data_dir_name`, and `failed_uploads_directory_name` settings are **legacy from the old file-based system** and are no longer used in the current database-driven implementation.
+
+## Plate overview thumbnails
+
+Set `warm_plate_overview: true` to prepare a 96 × 96 pixel thumbnail for the
+first registered field of each well after in-place OME-Zarr plate registration.
+The importer requests up to 32 thumbnails at a time through the importing
+user's OMERO session. This adds time to the import and reduces the wait when
+opening a plate in OMERO.web. Other fields are still rendered on demand.
+
+This option is off by default. It is independent of the OMERO CLI
+`skip_thumbnails` flag. If a thumbnail request fails, check the importer log.
+The plate remains registered and OMERO can render missing thumbnails later.
 
 ## Environment Variables
 
