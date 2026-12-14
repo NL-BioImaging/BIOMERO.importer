@@ -53,9 +53,10 @@ def annotation(values, annotation_id=80):
     return result
 
 
+@pytest.mark.parametrize("enabled", [None, False, True])
 @pytest.mark.parametrize("alive", [True, False])
 def test_registration_renews_expired_connection_before_start(
-    importer, connections, monkeypatch, tmp_path, alive,
+    importer, connections, monkeypatch, tmp_path, alive, enabled,
 ):
     from biomero_importer.utils import register
 
@@ -72,8 +73,8 @@ def test_registration_renews_expired_connection_before_start(
     monkeypatch.setattr(importer, "ensure_import_annotations", MagicMock())
     warm = MagicMock(side_effect=RuntimeError("thumbnail service offline"))
     monkeypatch.setattr(module, "warm_plate_overview", warm)
-    if alive:
-        importer.config["warm_plate_overview"] = True
+    if enabled is not None:
+        importer.config["warm_plate_overview"] = enabled
     result_path = tmp_path / "result.ome.zarr"
     result_path.mkdir()
 
@@ -85,11 +86,13 @@ def test_registration_renews_expired_connection_before_start(
     assert successful[0][3] == 991
     register_plate.assert_called_once()
     assert register_plate.call_args.args[0] is (original if alive else fresh)
-    if alive:
-        warm.assert_called_once_with(original, 991, importer.logger)
-        root.suConn.assert_not_called()
+    if enabled:
+        warm.assert_called_once_with(original if alive else fresh, 991, importer.logger)
     else:
         warm.assert_not_called()
+    if alive:
+        root.suConn.assert_not_called()
+    else:
         root.suConn.assert_called_once_with("requester", ttl=6000000)
         fresh.setGroupForSession.assert_called_once_with(17)
         root.suConn.return_value.__exit__.assert_called_once()
