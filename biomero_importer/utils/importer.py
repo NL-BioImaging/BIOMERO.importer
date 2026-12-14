@@ -139,6 +139,31 @@ def omero_connection_keepalive(
             )
 
 
+def warm_plate_overview(conn, plate_id, logger):
+    """Populate OMERO.web's default 96 px cache for the first field of each well."""
+    import omero.sys
+    rows = conn.getQueryService().projection(
+        "select s.well.id, s.image.id from WellSample s "
+        "where s.well.plate.id = :pid order by s.id",
+        omero.sys.ParametersI().addLong("pid", plate_id),
+    )
+    wells = {}
+    for well, image in rows:
+        wells.setdefault(well.val, image.val)
+    images = list(wells.values())
+    ready = 0
+    for start in range(0, len(images), 32):
+        batch = images[start:start + 32]
+        try:
+            thumbs = conn.getThumbnailSet([rlong(i) for i in batch], 96)
+            ready += sum(bool(thumbs.get(i)) for i in batch)
+        except Exception:
+            logger.warning("Plate %s thumbnail batch %s failed", plate_id, start, exc_info=True)
+    log = logger.info if ready == len(images) else logger.warning
+    log("Plate %s overview thumbnails ready %s/%s", plate_id, ready, len(images))
+    return ready
+
+
 def _zarr_import_title(uri):
     """Derive an OMERO object name from a Zarr URI."""
     path = urlsplit(str(uri).replace("\\", "/")).path.rstrip("/")
@@ -896,6 +921,13 @@ class DataPackageImporter:
         image_ids = [obj.getId().getValue() for obj in objs]
         is_plate = "plate" in zattrs
         if image_ids:
+            if is_plate and self.config.get("warm_plate_overview", True):
+                for plate_id in image_ids:
+                    try:
+                        warm_plate_overview(conn, plate_id, self.logger)
+                    except Exception:
+                        # Registration has succeeded. Never retry a plate import because of thumbnails.
+                        self.logger.warning("Plate %s thumbnail generation failed", plate_id, exc_info=True)
             self.imported = True
             self.logger.info(f'Import successfully for {logical_uri}')
         else:
