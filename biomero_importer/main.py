@@ -402,7 +402,19 @@ def run_application(config: dict, groups_info, executor) -> None:
             f"Program completed. Total runtime: {end_time - start_time}")
 
 
+def exit_during_startup(signum, frame):
+    """Exit cleanly on SIGTERM before run_application installs its handler.
+
+    Without a handler, Python as container PID 1 ignores SIGTERM, so a stop
+    during the OMERO wait or migrations would end in a forced kill.
+    """
+    logging.getLogger(__name__).info(
+        "Stop requested during startup; exiting.")
+    raise SystemExit(0)
+
+
 def main():
+    signal.signal(signal.SIGTERM, exit_during_startup)
     logger = logging.getLogger(__name__)
     try:
         config = load_config()

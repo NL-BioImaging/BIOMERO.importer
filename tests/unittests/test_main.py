@@ -174,3 +174,33 @@ def test_run_application(mock_config, mock_groups_info, mock_database_poller):
         mock_database_poller.start.assert_called_once()
         mock_database_poller.stop.assert_called_once()
         mock_executor.shutdown.assert_called_once_with(wait=True)
+
+
+def test_sigterm_during_startup_exits_cleanly(mock_config):
+    """A stop while waiting for OMERO exits with code 0 before setup."""
+    import signal
+    from biomero_importer import main as main_module
+
+    def stop_during_wait():
+        signal.raise_signal(signal.SIGTERM)
+        return True
+
+    previous = signal.getsignal(signal.SIGTERM)
+    # Without main's own handler, this one swallows the signal so the test
+    # fails instead of terminating the test run.
+    signal.signal(signal.SIGTERM, lambda signum, frame: None)
+    try:
+        with patch.object(main_module, 'load_config',
+                          return_value=mock_config), \
+             patch.object(main_module.logging, 'basicConfig'), \
+             patch.object(main_module.logging, 'FileHandler'), \
+             patch.object(main_module, 'test_omero_connection',
+                          side_effect=stop_during_wait), \
+             patch.object(main_module, 'initialize_system') as initialize:
+            with pytest.raises(SystemExit) as stopped:
+                main_module.main()
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    assert stopped.value.code == 0
+    initialize.assert_not_called()
