@@ -152,9 +152,10 @@ application stops polling and waits for the executor to finish. Avoid wrapping
 that entrypoint in `conda run`, which can prevent the application receiving
 SIGTERM.
 
-Signal delivery does not bound the duration of an active import. Check active
-work before a planned stop; a job that exceeds Docker's stop grace period can
-still be killed.
+Running imports are waited for until Docker's stop timeout (10 seconds by
+default); an import still running then is ended and marked failed on the next
+startup. Check active work before a planned stop, and raise the service's
+`stop_grace_period` in Docker Compose to give long imports more time.
 
 ### Log Files
 
@@ -203,4 +204,4 @@ The system includes comprehensive error handling:
 - **Dangling Orders**: Automatically marks stale orders as failed on startup
 - **Retry Logic**: Database operations include retry mechanisms
 - **Detailed Logging**: All operations are logged with appropriate detail levels
-- **Graceful Shutdown**: Proper cleanup of resources and connections
+- **Graceful Shutdown**: Waits for running imports on stop (see [Container shutdown](#container-shutdown))

@@ -373,7 +373,6 @@ def run_application(config: dict, groups_info, executor) -> None:
     """
     logger = logging.getLogger(__name__)
     shutdown_event = Event()
-    shutdown_timeout = config.get('shutdown_timeout', 30)
 
     def graceful_exit(signum, frame):
         logger.info("Graceful shutdown initiated.")
