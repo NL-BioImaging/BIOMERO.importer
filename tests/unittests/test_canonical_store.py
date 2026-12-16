@@ -1198,9 +1198,29 @@ def test_evict_refuses_when_the_marker_differs_from_the_source(
     assert promoted.is_dir()
 
 
-def test_evict_refuses_a_missing_store(tmp_path, source_record):
+def test_evict_refuses_a_missing_store_without_creating_anything(
+        tmp_path, source_record):
     with pytest.raises(InvalidCanonicalStore, match="does not exist"):
         CanonicalStore(tmp_path).evict(source_record, never_referenced)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_evict_refuses_a_store_reached_through_a_link(
+        tmp_path, source_record):
+    promoted = promote(tmp_path, source_record)
+    (tmp_path / "project").rename(tmp_path / "real-project")
+    try:
+        (tmp_path / "project").symlink_to(
+            tmp_path / "real-project", target_is_directory=True)
+    except OSError:
+        pytest.skip("symbolic links are not available")
+
+    with pytest.raises(InvalidCanonicalStore, match="symbolic link"):
+        CanonicalStore(tmp_path).evict(source_record, never_referenced)
+
+    assert (tmp_path / "real-project" / promoted.relative_to(
+        tmp_path / "project") / "0" / "chunk").is_file()
 
 
 def test_evict_is_refused_while_another_process_holds_the_lock(
@@ -1274,19 +1294,46 @@ def test_store_out_of_place_after_a_crash_can_be_renamed_back(
     assert CanonicalStore(tmp_path).adopt(source_record) == promoted
 
 
-def test_failed_deletion_names_the_leftover(
+def test_failed_deletion_is_told_apart_and_names_the_leftover(
         tmp_path, source_record, monkeypatch):
-    promote(tmp_path, source_record)
+    """A deletion that stops after before_delete is not "left unchanged"."""
+    promoted = promote(tmp_path, source_record)
+    calls = []
 
     def fail(path, *args, **kwargs):
         raise OSError(errno.EBUSY, "busy")
 
     monkeypatch.setattr(canonical_store.shutil, "rmtree", fail)
 
-    with pytest.raises(OSError) as excinfo:
-        CanonicalStore(tmp_path).evict(source_record, never_referenced)
+    with pytest.raises(canonical_store.CanonicalStoreDeletionFailed) as excinfo:
+        CanonicalStore(tmp_path).evict(
+            source_record, never_referenced,
+            before_delete=lambda: calls.append("record removed"))
 
-    assert ".pruning-" in "".join(excinfo.value.__notes__)
+    assert not isinstance(excinfo.value, OSError)
+    assert calls == ["record removed"]
+    assert excinfo.value.leftover.parent == promoted.parent
+    assert excinfo.value.leftover.name.startswith(".pruning-")
+    assert excinfo.value.leftover.is_dir()
+
+
+def test_failed_move_back_names_the_store_out_of_place(
+        tmp_path, source_record, monkeypatch):
+    promoted = promote(tmp_path, source_record)
+    real_rename = os.rename
+
+    def refuse_move_back(source, destination):
+        if Path(source).name.startswith(".pruning-"):
+            raise PermissionError(errno.EACCES, "in use")
+        real_rename(source, destination)
+
+    monkeypatch.setattr(canonical_store.os, "rename", refuse_move_back)
+
+    with pytest.raises(canonical_store.CanonicalStoreMoveBackFailed) as excinfo:
+        CanonicalStore(tmp_path).evict(source_record, lambda: True)
+
+    assert not promoted.exists()
+    assert (excinfo.value.leftover / "0" / "chunk").is_file()
 
 
 def test_evicted_source_is_promoted_again_on_the_same_path(
@@ -1298,3 +1345,56 @@ def test_evicted_source_is_promoted_again_on_the_same_path(
 
     assert again == promoted
     assert CanonicalStore(tmp_path).adopt(source_record) == promoted
+
+
+class FakeAnnotationConnection:
+    """Returns a fixed list of links in pages, as BlitzGateway does."""
+
+    def __init__(self, links):
+        self.links = links
+        self.requests = []
+
+    def getAnnotationLinks(self, object_type, ns, params):
+        offset = params.getOffset().val
+        limit = params.getLimit().val
+        self.requests.append((object_type, ns, offset, limit))
+        return iter(self.links[offset:offset + limit])
+
+
+def test_annotation_links_reads_every_page(monkeypatch):
+    monkeypatch.setattr(canonical_store, "ANNOTATION_PAGE_SIZE", 2)
+    conn = FakeAnnotationConnection(["a", "b", "c", "d", "e"])
+
+    links = list(canonical_store.annotation_links(conn, "Image", "ns"))
+
+    assert links == ["a", "b", "c", "d", "e"]
+    assert [request[2] for request in conn.requests] == [0, 2, 4]
+
+
+def test_annotation_links_stops_after_a_full_last_page(monkeypatch):
+    monkeypatch.setattr(canonical_store, "ANNOTATION_PAGE_SIZE", 2)
+    conn = FakeAnnotationConnection(["a", "b"])
+
+    assert list(canonical_store.annotation_links(conn, "Plate", "ns")) == [
+        "a", "b"]
+    assert [request[2] for request in conn.requests] == [0, 2]
+
+
+def test_managed_locators_finds_locations_at_any_depth():
+    manifest = {
+        "storageRoot": "group-1",
+        "relativePath": "results/Image-1.ome.zarr",
+        "images": [
+            {"source": {"storageRoot": "group-1",
+                        "relativePath": "a/.processed/Image-2.ome.zarr"}},
+            {"labels": ({"storageRoot": "group-2", "relativePath": "b"},)},
+        ],
+        "incomplete": {"storageRoot": "group-3"},
+        "empty": {"storageRoot": "", "relativePath": "c"},
+    }
+
+    assert canonical_store.managed_locators(manifest) == {
+        ("group-1", "results/Image-1.ome.zarr"),
+        ("group-1", "a/.processed/Image-2.ome.zarr"),
+        ("group-2", "b"),
+    }
