@@ -127,6 +127,15 @@ Canonical storage must remain available through the configured shared mounts
 and storage mappings. Deleting or moving the canonical arrays breaks results
 that reference them. See [storage and preprocessing](storage.md).
 
+Remove canonical copies only through the BIOMERO canonical storage management
+admin script, described in the
+[NL-BIOMERO shallow storage guide](https://nl-bioimaging.github.io/NL-BIOMERO/sysadmin/remote-shallower.html#managing-canonical-storage).
+It removes a store with `CanonicalStore.evict`, which accepts only stores that
+BIOMERO promoted (inside a `.processed` folder, with an internal marker), never
+a Zarr indexed in place. Under the creation lock it renames the store to
+`.pruning-<hex>.<name>`, checks the references once more and only then deletes
+it; a folder with that name left after a crash can be renamed back.
+
 ## Canonical source metadata
 
 Indexing a canonical source records its detailed identities (pixel identity,
