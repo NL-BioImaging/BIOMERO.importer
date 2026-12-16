@@ -4,6 +4,9 @@
 # Paths settings
 log_file_path: logs/app.logs
 base_dir: /data
+# Optional extra folders that import orders may reference (besides base_dir,
+# IMPORT_MOUNT_PATH and UPLOADER_DESTINATION_DIR)
+# allowed_import_roots: [/mnt/extra-storage]
 data_dir_name: .omerodata
 # ingest_tracking_db: sqlite:///OMERO/ingest_tracking.db
 ingest_tracking_db: postgresql+psycopg2://biomero:biomero@database-biomero:5432/biomero

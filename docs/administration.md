@@ -11,8 +11,11 @@ ingest_tracking_db: "postgresql://user:password@host:port/database"
 # OMERO connection (set via environment variables)
 # OMERO_HOST, OMERO_USER, OMERO_PASSWORD, OMERO_PORT
 
-# File system paths (legacy - only base_dir is used in current implementation)
+# Import mount. Order files must lie inside it, IMPORT_MOUNT_PATH,
+# UPLOADER_DESTINATION_DIR or one of allowed_import_roots.
 base_dir: /data
+# Optional extra folders that import orders may reference
+# allowed_import_roots: [/mnt/extra-storage]
 
 # Processing settings
 max_workers: 4
@@ -46,6 +49,9 @@ The system uses these environment variables:
 - `OMERO_USER`: OMERO root user
 - `OMERO_PASSWORD`: OMERO root password
 - `OMERO_PORT`: OMERO server port
+- `IMPORT_MOUNT_PATH`: Import mount path; order files may lie inside it.
+- `UPLOADER_DESTINATION_DIR`: OMERO.biomero's web-upload folder as mounted in
+  the importer (default: `/tus_destination`); order files may lie inside it.
 - `PODMAN_USERNS_MODE`: Set to "keep-id" for Linux user namespace mapping in preprocessing
 - `PROCESSED_DATA_FOLDER`: Subfolder name for preprocessing outputs and canonical
   Zarr storage (default: `.processed` when the variable is unset or empty).
