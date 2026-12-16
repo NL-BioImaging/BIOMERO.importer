@@ -88,6 +88,13 @@ PREPROC_RESULT_NAME = "name"
 PREPROC_RESULT_LOCAL_ALT = "local_alt_path"
 PREPROC_RESULT_LOCAL_FULL = "local_full_path"
 PREPROC_RESULT_METADATA = "metadata"
+# OMERO.biomero's upload folder in NL-BIOMERO, mounted into the importer.
+DEFAULT_UPLOADER_DESTINATION_DIR = "/tus_destination"
+ORDER_PATHS_REFUSED = (
+    "Order refused: every file must be a local path inside the import "
+    "folders (base_dir, IMPORT_MOUNT_PATH, UPLOADER_DESTINATION_DIR or "
+    "allowed_import_roots)."
+)
 
 
 @contextmanager
@@ -137,6 +144,52 @@ def omero_connection_keepalive(
                 "OMERO keepalive thread for %s did not stop",
                 operation_name,
             )
+
+
+def allowed_import_roots(config):
+    """Return the folders whose files import orders may reference.
+
+    Args:
+        config (dict): Importer settings; ``base_dir`` and the optional
+            ``allowed_import_roots`` list are read.
+
+    Returns:
+        list[str]: Configured roots, without duplicates.
+    """
+    roots = [
+        config.get("base_dir") or "/data",
+        os.getenv("IMPORT_MOUNT_PATH"),
+        os.getenv("UPLOADER_DESTINATION_DIR", DEFAULT_UPLOADER_DESTINATION_DIR),
+        *(config.get("allowed_import_roots") or []),
+    ]
+    return [root for root in dict.fromkeys(roots) if root]
+
+
+def is_allowed_import_path(path, roots):
+    """Return whether an order file is a local path inside one of ``roots``.
+
+    URLs and relative paths are refused, so an order cannot make the importer
+    read a remote store. Containment holds for the normalised path and after
+    resolving symbolic links.
+    """
+    if (
+        not isinstance(path, str)
+        or "\x00" in path
+        or "://" in path
+        or not os.path.isabs(path)
+    ):
+        return False
+    for root in roots:
+        try:
+            if all(
+                os.path.commonpath([resolve(root), resolve(path)])
+                == resolve(root)
+                for resolve in (os.path.abspath, os.path.realpath)
+            ):
+                return True
+        except (TypeError, ValueError, OSError):
+            continue
+    return False
 
 
 def _zarr_import_title(uri):
@@ -795,21 +848,11 @@ class DataPackageImporter:
         # --- start copy from register.main() ---
 
         validate_endpoint(endpoint)
-        store = None
-        if uri.startswith("/"):
-            store = zarr.storage.LocalStore(uri, read_only=True)
-        else:
-            storage_options = {}
-            if nosignrequest:
-                storage_options['anon'] = True
-
-            if endpoint:
-                storage_options['client_kwargs'] = {'endpoint_url': endpoint}
-
-            store = zarr.storage.FsspecStore.from_url(uri,
-                                                      read_only=True,
-                                                      storage_options=storage_options
-                                                      )
+        if not os.path.isabs(uri) or "://" in uri:
+            # Orders reference files on the import mount only; never open a
+            # remote store on an order's behalf.
+            raise ValueError("Only local Zarr paths can be imported")
+        store = zarr.storage.LocalStore(uri, read_only=True)
 
         zattrs = load_attrs(store)
         objs = []
@@ -1521,6 +1564,20 @@ class DataPackageImporter:
             if not (intended_username and group_name):
                 self.logger.error(
                     "Missing required user or group information in data package.")
+                return [], [], True
+
+            roots = allowed_import_roots(self.config)
+            refused = [
+                path for path in self.data_package.get('Files') or []
+                if not is_allowed_import_path(path, roots)
+            ]
+            if refused:
+                self.logger.warning(
+                    "Refusing order %s: %d file(s) outside %r, e.g. %r",
+                    self.data_package.get('UUID'), len(refused), roots,
+                    refused[0],
+                )
+                self.data_package['Description'] = ORDER_PATHS_REFUSED
                 return [], [], True
             # TODO: can we use this decorator instead? no?
             retry_count = 0
