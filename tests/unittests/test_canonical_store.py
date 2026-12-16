@@ -1050,19 +1050,24 @@ def test_promoted_source_refuses_a_marker_for_another_location(
 
 def test_promoted_source_refuses_a_store_reached_through_a_link(
         tmp_path, source_record):
-    real_root = tmp_path / "real"
-    real_root.mkdir()
-    promote(real_root, source_record)
-    managed_root = tmp_path / "managed"
-    managed_root.mkdir()
+    """A link inside the root is refused; one leaving it is an escape."""
+    promote(tmp_path, source_record)
+    (tmp_path / "project").rename(tmp_path / "real-project")
+    outside = tmp_path.parent / f"{tmp_path.name}-outside"
+    outside.mkdir()
     try:
-        (managed_root / "project").symlink_to(
-            real_root / "project", target_is_directory=True)
+        (tmp_path / "project").symlink_to(
+            tmp_path / "real-project", target_is_directory=True)
+        (outside / "project").symlink_to(
+            tmp_path / "real-project", target_is_directory=True)
     except OSError:
         pytest.skip("symbolic links are not available")
 
     with pytest.raises(InvalidCanonicalStore, match="symbolic link"):
-        CanonicalStore(managed_root).promoted_source(
+        CanonicalStore(tmp_path).promoted_source(
+            source_record["relativePath"])
+    with pytest.raises(ValueError, match="escapes"):
+        CanonicalStore(outside).promoted_source(
             source_record["relativePath"])
 
 
