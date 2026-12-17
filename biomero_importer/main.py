@@ -15,7 +15,7 @@ from collections import UserDict
 # Local module imports
 from .utils.initialize import finalize_dangling_orders_and_get_last_id, initialize_system, test_omero_connection
 from .utils.upload_order_manager import UploadOrderManager
-from .utils.importer import DataPackageImporter
+from .utils.importer import DataPackageImporter, use_register_zarr
 from .utils.ingest_tracker import (
     log_ingestion_step,
     prepare_ingest_tracker_for_worker,
@@ -386,6 +386,10 @@ def run_application(config: dict, groups_info, executor) -> None:
     db_poller = DatabasePoller(config, executor)
     db_poller.start()
     log_flag(logger, 'start')
+    logger.info(
+        "Zarr registration (USE_REGISTER_ZARR): %s",
+        "on" if use_register_zarr(config) else "off",
+    )
     start_time = datetime.datetime.now()
 
     try:

@@ -1,5 +1,4 @@
 from copy import deepcopy
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -34,7 +33,7 @@ def channel_context(count=2):
 
 @pytest.mark.parametrize("zarr_format", [2, 3])
 def test_registration_persists_channel_wavelengths_without_changing_store(
-        tmp_path, monkeypatch, zarr_format):
+        tmp_path, zarr_format):
     path = tmp_path / "source.ome.zarr"
     root = zarr.open_group(path, mode="w", zarr_format=zarr_format)
     pixels = np.arange(24, dtype=np.uint16).reshape(1, 2, 1, 3, 4)
@@ -62,16 +61,13 @@ def test_registration_persists_channel_wavelengths_without_changing_store(
         root.attrs.update(attrs)
     before = {p.relative_to(path): p.read_bytes()
               for p in path.rglob("*") if p.is_file()}
-    conn, image, logical, families, models = channel_context()
-    monkeypatch.setattr(register, "load_families", lambda _: families)
-    monkeypatch.setattr(register, "load_models", lambda _: models)
-    monkeypatch.setattr(register, "set_external_info", lambda *args: None)
+    conn, image, logical, _, _ = channel_context()
 
-    register.register_image(
-        conn, zarr.storage.LocalStore(path, read_only=True),
-        SimpleNamespace(uri=str(path), name="source"),
+    register.set_image_metadata(
+        conn, zarr.storage.LocalStore(path, read_only=True), 42,
     )
 
+    conn.getObject.assert_called_once_with("Image", 42)
     image.getChannels.assert_called_once_with(noRE=True)
     for obj, ex, em in zip(logical, [488, 561], [520, 600]):
         assert obj.excitationWave.getValue() == pytest.approx(ex)

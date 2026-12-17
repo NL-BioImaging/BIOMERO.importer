@@ -64,10 +64,9 @@ def test_registration_renews_expired_connection_before_start(
     fresh.keepAlive.return_value = True
     registered = MagicMock()
     registered.getId.return_value.getValue.return_value = 991
-    register_plate = MagicMock(return_value=registered)
+    register_plate = MagicMock(return_value=([registered], {"plate": {}}))
     monkeypatch.setattr(module, "SHALLOW_ZARR_ENABLED", False)
-    monkeypatch.setattr(register, "load_attrs", lambda store: {"plate": {}})
-    monkeypatch.setattr(register, "register_plate", register_plate)
+    monkeypatch.setattr(register, "register_zarr", register_plate)
     monkeypatch.setattr(register, "link_to_target", MagicMock())
     monkeypatch.setattr(importer, "ensure_import_annotations", MagicMock())
     result_path = tmp_path / "result.ome.zarr"
@@ -98,8 +97,7 @@ def test_registration_disconnect_is_not_replayed(
     original.keepAlive.return_value = True
     register_plate = MagicMock(side_effect=ConnectionError("session lost"))
     monkeypatch.setattr(module, "SHALLOW_ZARR_ENABLED", False)
-    monkeypatch.setattr(register, "load_attrs", lambda store: {"plate": {}})
-    monkeypatch.setattr(register, "register_plate", register_plate)
+    monkeypatch.setattr(register, "register_zarr", register_plate)
     result_path = tmp_path / "result.ome.zarr"
     result_path.mkdir()
 
@@ -153,9 +151,8 @@ def test_session_expiring_during_preparation_is_replaced_for_registration(
     monkeypatch.setattr(lifecycle, "ImportLifecycleEngine", lambda *args: engine)
     registered = MagicMock()
     registered.getId.return_value.getValue.return_value = 991
-    register_plate = MagicMock(return_value=registered)
-    monkeypatch.setattr(register, "load_attrs", lambda store: {"plate": {}})
-    monkeypatch.setattr(register, "register_plate", register_plate)
+    register_plate = MagicMock(return_value=([registered], {"plate": {}}))
+    monkeypatch.setattr(register, "register_zarr", register_plate)
     monkeypatch.setattr(register, "link_to_target", MagicMock())
     monkeypatch.setattr(importer, "ensure_import_annotations", MagicMock())
 

@@ -139,6 +139,31 @@ def omero_connection_keepalive(
             )
 
 
+_TRUE_VALUES = ("true", "1", "yes", "on")
+_FALSE_VALUES = ("false", "0", "no", "off", "")
+
+
+def use_register_zarr(config):
+    """Whether Zarr stores are registered in place rather than imported.
+
+    ``USE_REGISTER_ZARR`` overrides the ``use_register_zarr`` setting. Both
+    accept true/false, 1/0, yes/no and on/off in any case; the default is on.
+    """
+    value = os.getenv("USE_REGISTER_ZARR", config.get("use_register_zarr", True))
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in _TRUE_VALUES:
+        return True
+    if text in _FALSE_VALUES:
+        return False
+    logging.getLogger(__name__).warning(
+        "Ignoring invalid USE_REGISTER_ZARR value %r; Zarr registration "
+        "stays on", value,
+    )
+    return True
+
+
 def _zarr_import_title(uri):
     """Derive an OMERO object name from a Zarr URI."""
     path = urlsplit(str(uri).replace("\\", "/")).path.rstrip("/")
@@ -640,7 +665,7 @@ class DataPackageImporter:
         self.password = os.getenv('OMERO_PASSWORD')
         self.user = os.getenv('OMERO_USER')
         self.port = os.getenv('OMERO_PORT')
-        self.use_register_zarr = os.getenv('USE_REGISTER_ZARR', config.get('use_register_zarr', True))
+        self.use_register_zarr = use_register_zarr(config)
 
         # Validate environment variables
         if not all([self.host, self.password, self.user, self.port]):
@@ -738,12 +763,10 @@ class DataPackageImporter:
 
     @connection
     def import_zarr(self, conn, uri, target, target_by_name=None, endpoint=None, nosignrequest=False):
-        # Using https://github.com/BioNGFF/omero-import-utils/blob/main/metadata/register.py
-        # Also using updates from https://github.com/ome/omero-cli-zarr/blob/master/src/omero_zarr/zarr_import.py
-        from .register import (load_attrs, register_image, register_plate, link_to_target, validate_endpoint,
-                               get_omexml_bytes, full_import, parse_image_metadata, set_rendering_settings,
-                               set_external_info, label_rendering_metadata)
-        import zarr
+        # omero-cli-zarr creates the objects (omero_zarr.zarr_import, which
+        # replaced BioNGFF/omero-import-utils metadata/register.py);
+        # register.py adds the BIOMERO parts.
+        from .register import link_to_target, register_zarr
         from types import SimpleNamespace
 
         logical_uri = str(uri)
@@ -775,96 +798,24 @@ class DataPackageImporter:
                     uri,
                 )
 
-        args = SimpleNamespace(
-            uri=uri,
-            endpoint=endpoint,
+        objs, zattrs = register_zarr(
+            conn,
+            uri,
             name=file_title,
+            endpoint=endpoint,
             nosignrequest=nosignrequest,
-            target=str(target),
-            target_by_name=target_by_name,
             plate_label_paths=(
                 dict(shallow_registration.plate_label_paths)
-                if shallow_registration is not None else {}
+                if shallow_registration is not None else None
             ),
             plate_label_name=(
                 shallow_registration.plate_label_name
                 if shallow_registration is not None else None
             ),
         )
-        
-        # --- start copy from register.main() ---
 
-        validate_endpoint(endpoint)
-        store = None
-        if uri.startswith("/"):
-            store = zarr.storage.LocalStore(uri, read_only=True)
-        else:
-            storage_options = {}
-            if nosignrequest:
-                storage_options['anon'] = True
-
-            if endpoint:
-                storage_options['client_kwargs'] = {'endpoint_url': endpoint}
-
-            store = zarr.storage.FsspecStore.from_url(uri,
-                                                      read_only=True,
-                                                      storage_options=storage_options
-                                                      )
-
-        zattrs = load_attrs(store)
-        objs = []
-        if "plate" in zattrs:
-            print("Registering: Plate")
-            objs = [register_plate(conn, store, args, zattrs)]
-        else:
-            if "bioformats2raw.layout" in zattrs and zattrs["bioformats2raw.layout"] == 3:
-                print("Registering: bioformats2raw.layout")
-                zarr_name = args.uri.rstrip("/").split("/")[-1]
-                if args.name:
-                    zarr_name = args.name
-                # try to load OME/METADATA.ome.xml
-                omexml_bytes = get_omexml_bytes(store)
-                if omexml_bytes is not None:
-                    print("Importing OME/METADATA.ome.xml")
-                    rsp = full_import(conn.c, omexml_bytes)
-                    for series, p in enumerate(rsp.pixels):
-                        # set external info. NB: order of pixels MUST match the series 0, 1, 2...
-                        image = conn.getObject("Image", p.image.id.val)
-                        image_path = str(series)
-                        image_attrs = load_attrs(store, image_path)
-                        # pixels_type is only used if we have *incomplete* `omero` metadata
-                        sizes, pixel_size, pixels_type = parse_image_metadata(store, image_attrs, image_path)
-                        image_attrs = label_rendering_metadata(
-                            store, image_attrs, image_path,
-                            channel_count=sizes.get("c", 1),
-                        )
-                        rnd_def = set_rendering_settings(conn, image, image_attrs, pixels_type)
-                        if rnd_def is not None:
-                            conn.getUpdateService().saveAndReturnObject(rnd_def)
-                        set_external_info(image._obj, args, image_path=image_path)
-                        # default name is METADATA.ome.xml [series], based on clientPath?
-                        new_name = image.name.replace("METADATA.ome.xml", zarr_name)
-                        print("Imported Image:", image.id, new_name)
-                        image.setName(new_name)
-                        image.save()  # save Name and ExternalInfo
-                        objs.append(image)
-                else:
-                    print("OME/METADATA.ome.xml Not Found")
-                    series = 0
-                    series_exists = True
-                    while series_exists:
-                        try:
-                            print("Checking for series:", series)
-                            obj = register_image(conn, store, args, None, image_path=str(series))
-                            objs.append(obj)
-                        except FileNotFoundError:
-                            series_exists = False
-                        series += 1
-            else:
-                print("Registering: Image")
-                objs = [register_image(conn, store, args, zattrs)]
-
-        if args.target or args.target_by_name:
+        if target or target_by_name:
+            args = SimpleNamespace(target=str(target), target_by_name=target_by_name)
             for obj in objs:
                 link_to_target(args, conn, obj)
 
@@ -890,8 +841,6 @@ class DataPackageImporter:
                     object_id,
                     shallow_registration.collection_root,
                 )
-
-        # --- end copy from register.main() ---
 
         image_ids = [obj.getId().getValue() for obj in objs]
         is_plate = "plate" in zattrs
