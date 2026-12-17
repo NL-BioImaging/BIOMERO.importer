@@ -3,6 +3,7 @@
 
 #
 # Copyright (C) 2025 University of Dundee & Open Microscopy Environment.
+# Copyright (C) 2026 NL-BioImaging.
 # All rights reserved.
 #
 # This program is free software; you can redistribute it and/or modify
