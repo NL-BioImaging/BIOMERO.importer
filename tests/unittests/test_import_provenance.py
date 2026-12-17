@@ -477,18 +477,12 @@ def test_post_registration_path_failure_preserves_exact_ids_not_booleans(
 def test_metadata_failure_reports_registered_ids_without_reimport(
     importer, connections, monkeypatch,
 ):
-    from biomero_importer.utils import register
-
     original, _, _, _ = connections
     original.keepAlive.return_value = True
-
-    def import_zarr(*args, **kwargs):
-        importer._zarr_metadata = [(991, None, None)]
-        return [991], True
-
-    importer.import_zarr = MagicMock(side_effect=import_zarr)
-    monkeypatch.setattr(register, "set_registered_metadata", MagicMock(
-        side_effect=RuntimeError("channel save failed")))
+    importer.import_zarr = MagicMock(side_effect=module.ZarrMetadataError(
+        [991], True, RuntimeError("channel save failed")))
+    annotate = MagicMock()
+    monkeypatch.setattr(importer, "ensure_import_annotations", annotate)
 
     successful, failed = upload(importer, original)
 
@@ -498,3 +492,5 @@ def test_metadata_failure_reports_registered_ids_without_reimport(
     description = importer.data_package["Description"]
     assert "registered Plate IDs: [991]" in description
     assert "do not reimport" in description
+    assert "channel save failed" in description
+    annotate.assert_not_called()

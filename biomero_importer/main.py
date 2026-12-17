@@ -387,8 +387,8 @@ def run_application(config: dict, groups_info, executor) -> None:
     db_poller.start()
     log_flag(logger, 'start')
     logger.info(
-        "Zarr registration (USE_REGISTER_ZARR): %s",
-        "on" if use_register_zarr(config) else "off",
+        "Zarr registration (USE_REGISTER_ZARR): "
+        f"{'on' if use_register_zarr(config) else 'off'}"
     )
     start_time = datetime.datetime.now()
 
