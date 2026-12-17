@@ -20,12 +20,12 @@ shared workspace environment or a running service container.
 
 Install the platform-specific ZeroC Ice 3.6.5 wheel from Glencoe before the
 editable package install. Do not ask pip to build `zeroc-ice` from PyPI. Then
-install the project with its test and identity dependencies:
+install the project with its test, identity and zarr-import dependencies:
 
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\python -m pip install "zeroc-ice @ https://github.com/glencoesoftware/zeroc-ice-py-win-x86_64/releases/download/20240325/zeroc_ice-3.6.5-cp312-cp312-win_amd64.whl"
-.\.venv\Scripts\python -m pip install -e ".[test,identity]"
+.\.venv\Scripts\python -m pip install -e ".[test,identity,zarr-import]"
 .\.venv\Scripts\python -m pip check
 ```
 

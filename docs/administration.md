@@ -52,7 +52,13 @@ The system uses these environment variables:
   Read when the importer starts. Surrounding spaces are removed, and an empty or
   spaces-only value counts as unset. Otherwise the value is used as supplied:
   no leading dot is added or removed. Use a single relative subfolder name.
-- `USE_REGISTER_ZARR`: Set to "true" to enable zarr register script - requires omero-zarr-pixel-buffer (overrides config file setting)
+- `USE_REGISTER_ZARR`: Register OME-Zarr stores in place instead of
+  importing them (default on; overrides `use_register_zarr` in the config
+  file). Accepts `true`/`false`, `1`/`0`, `yes`/`no` or `on`/`off`, in any
+  case; the startup log shows the effective value. Registration uses
+  [omero-cli-zarr](https://github.com/ome/omero-cli-zarr/blob/v0.9.0/src/omero_zarr/zarr_import.py) and needs the `zarr-import` extra
+  (`pip install "biomero-importer[zarr-import]"`, included in the NL-BIOMERO
+  importer image) and omero-zarr-pixel-buffer on OMERO.server.
 - `BIOMERO_SHALLOW_ZARR`: Opt in to the native `biomero.shallow-zarr`
   lifecycle operation. Existing orders are unchanged when false or absent.
   Enabling it requires installing the importer with its identity extra:
@@ -95,11 +101,11 @@ The storage references explain why existing reads retain their paths:
 | Import route | Stored reference used for pixel access |
 | --- | --- |
 | Conventional in-place import | A filesystem symlink in OMERO's ManagedRepository. For preprocessed files, `upload_files()` retargets it to the converter's reported `full_path`, mapped to shared storage. |
-| Zarr registration (`USE_REGISTER_ZARR=true`) | `set_external_info()` records the Zarr path in each Image's `ExternalInfo.lsid`, appending the image node for series and Plates. The Zarr pixel buffer reads that stored path. This route does not rely on the ManagedRepository symlink redirection. |
+| Zarr registration (`USE_REGISTER_ZARR=true`) | omero-cli-zarr's `set_external_info()` records the Zarr path in each Image's `ExternalInfo.lsid`, appending the image node for series and Plates. The Zarr pixel buffer reads that stored path. This route does not rely on the ManagedRepository symlink redirection. |
 | Shallow Zarr registration | The importer resolves the stored canonical source or label location before registration, then records that physical path in `ExternalInfo.lsid`. Existing canonical `relativePath` values are resolved against their storage root, without substituting the current processed-folder setting. |
 
 See [`upload_files()`](https://github.com/NL-BioImaging/BIOMERO.importer/blob/main/biomero_importer/utils/importer.py),
-[`set_external_info()`](https://github.com/NL-BioImaging/BIOMERO.importer/blob/main/biomero_importer/utils/register.py), and
+omero-cli-zarr's [`set_external_info()`](https://github.com/ome/omero-cli-zarr/blob/v0.9.0/src/omero_zarr/zarr_import.py), and
 [`resolve_managed_source_path()`](https://github.com/NL-BioImaging/BIOMERO.importer/blob/main/biomero_importer/utils/result_zarr.py).
 In the pixel buffer, `ZarrPixelsService.getUri()` reads `ExternalInfo.lsid`,
 `asPath()` converts a local value with `Paths.get()`, and

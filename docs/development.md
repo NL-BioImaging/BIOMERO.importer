@@ -139,7 +139,7 @@ Use a repository-local Python 3.12 virtual environment. Install the matching
 before installing the test dependencies; do not build Ice from source.
 
 ```sh
-python -m pip install -e '.[test,identity]'
+python -m pip install -e '.[test,identity,zarr-import]'
 python -m pip check
 python -m pytest tests/unittests/ --cov=biomero_importer --cov-report=term-missing -v
 ```
