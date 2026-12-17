@@ -32,6 +32,7 @@ BIOMERO needs on top of it:
 """
 
 from copy import deepcopy
+from typing import Any, Mapping, Optional
 from itertools import product
 from math import isfinite
 from urllib.parse import urlsplit
@@ -57,8 +58,18 @@ logger = logging.getLogger(__name__)
 load_attrs = zarr_import.load_attrs
 
 
-def open_store(uri, endpoint=None, nosignrequest=False):
-    """Open a Zarr store read-only from a local path or a remote URL."""
+def open_store(uri: str, endpoint: Optional[str] = None,
+               nosignrequest: bool = False) -> zarr.storage.StoreLike:
+    """Open a Zarr store read-only.
+
+    Args:
+        uri (str): Local path, or a URL with a scheme (``s3://``, ``https://``).
+        endpoint (str): S3 endpoint for remote stores.
+        nosignrequest (bool): Read remote stores anonymously.
+
+    Returns:
+        zarr.storage.StoreLike: The opened store.
+    """
     if "://" not in uri:
         return zarr.storage.LocalStore(uri, read_only=True)
     storage_options = {}
@@ -71,8 +82,10 @@ def open_store(uri, endpoint=None, nosignrequest=False):
     )
 
 
-def register_zarr(conn, uri, name=None, endpoint=None, nosignrequest=False,
-                  plate_label_paths=None, plate_label_name=None):
+def register_zarr(conn, uri: str, name: Optional[str] = None,
+                  endpoint: Optional[str] = None, nosignrequest: bool = False,
+                  plate_label_paths: Optional[Mapping[str, Any]] = None,
+                  plate_label_name: Optional[str] = None) -> tuple:
     """Create the OMERO Images or Plate for one OME-Zarr store.
 
     Args:
@@ -102,35 +115,58 @@ def register_zarr(conn, uri, name=None, endpoint=None, nosignrequest=False,
     attrs = load_attrs(store)
     if "plate" in attrs:
         if plate_label_name is not None:
+            logger.info(f"Registering {uri} as a Plate backed by "
+                        f"{plate_label_name!r} label stores")
             plate, fields = register_label_plate(
                 conn, store, attrs, {**kwargs, "uri": uri},
                 plate_label_paths or {}, plate_label_name,
             )
         else:
+            logger.info(f"Registering {uri} as a Plate")
             plate = zarr_import.import_plate(
                 conn, store, attrs, {**kwargs, "uri": uri},
             )
             fields = plate_fields(conn, store, attrs, plate.getId().getValue())
         for image_id, field_store, image_path in fields:
             set_image_metadata(conn, field_store, image_id, image_path)
+        logger.info(f"Registered Plate {plate.getId().getValue()} "
+                    f"with {len(fields)} field Images")
         return [plate], attrs
 
+    # Images imported from OME/METADATA.ome.xml already have PlaneInfo.
+    plane_times = True
     if attrs.get("bioformats2raw.layout") == 3:
+        plane_times = zarr_import.get_omexml_bytes(store) is None
+        logger.info(f"Registering {uri} as bioformats2raw series "
+                    f"({'without' if plane_times else 'with'} OME-XML)")
         images = zarr_import.import_zarr(conn, uri, **kwargs)
         paths = [str(series) for series in range(len(images))]
     else:
         image_attrs = with_label_display(store, attrs, uri)
+        logger.info(f"Registering {uri} as "
+                    f"{'a label' if image_attrs is not attrs else 'an'} Image")
         images = [zarr_import.import_image(
             conn, store, {**kwargs, "uri": uri}, image_attrs,
         )]
         paths = [None]
     for image, image_path in zip(images, paths):
-        set_image_metadata(conn, store, image.getId().getValue(), image_path)
+        set_image_metadata(conn, store, image.getId().getValue(), image_path,
+                           plane_times=plane_times)
+    logger.info(f"Registered Image IDs "
+                f"{[image.getId().getValue() for image in images]}")
     return images, attrs
 
 
-def _well_samples(store, plate_attrs):
-    """Yield each well once, in the order omero-cli-zarr creates them."""
+def _well_samples(store: zarr.storage.StoreLike, plate_attrs: dict):
+    """Yield each well once, in the order omero-cli-zarr creates them.
+
+    Args:
+        store (zarr.storage.StoreLike): The Plate store.
+        plate_attrs (dict): The ``plate`` attributes of its root.
+
+    Yields:
+        tuple[dict, list]: The well entry and its field entries.
+    """
     seen = set()
     for well in plate_attrs["wells"]:
         if well["path"] in seen:
@@ -140,11 +176,23 @@ def _well_samples(store, plate_attrs):
         yield well, samples
 
 
-def plate_fields(conn, store, attrs, plate_id):
+def plate_fields(conn, store: zarr.storage.StoreLike, attrs: dict,
+                 plate_id: int) -> list:
     """Pair each field Image of a new Plate with its Zarr image path.
 
     omero-cli-zarr creates the field Images of a well in the order the well
-    lists them, so their IDs ascend in that order.
+    lists them, so their IDs ascend in that order. This also holds for remote
+    stores and needs no ``ExternalInfo`` query.
+
+    Args:
+        conn: Connection to OMERO.
+        store (zarr.storage.StoreLike): The Plate store.
+        attrs (dict): Root attributes of the store.
+        plate_id (int): ID of the new Plate.
+
+    Returns:
+        list: ``(image_id, store, image_path)`` per field; wells whose Image
+        count does not match the Zarr are left out with a warning.
     """
     rows = conn.getQueryService().projection(
         "select ws.well.row, ws.well.column, ws.image.id from WellSample ws "
@@ -159,9 +207,9 @@ def plate_fields(conn, store, attrs, plate_id):
         ids = images.get((well["rowIndex"], well["columnIndex"]), [])
         if len(ids) != len(samples):
             logger.warning(
-                "Plate %s well %s has %s Images for %s Zarr fields; "
-                "skipping its channel and time metadata",
-                plate_id, well["path"], len(ids), len(samples),
+                f"Plate {plate_id} well {well['path']} has {len(ids)} Images "
+                f"for {len(samples)} Zarr fields; skipping its channel and "
+                f"time metadata"
             )
             continue
         for image_id, sample in zip(ids, samples):
@@ -170,15 +218,29 @@ def plate_fields(conn, store, attrs, plate_id):
     return fields
 
 
-def register_label_plate(conn, store, attrs, kwargs, label_paths, label_name):
+def register_label_plate(conn, store: zarr.storage.StoreLike, attrs: dict,
+                         kwargs: dict, label_paths: Mapping[str, Any],
+                         label_name: str) -> tuple:
     """Create a Plate whose field pixels come from one label store each.
 
     omero-cli-zarr reads every field from the Plate store; shallow label
     results keep each field's label in its own store, so this loop reuses
     its building blocks with a store per field.
 
+    Args:
+        conn: Connection of the user who owns the new objects.
+        store (zarr.storage.StoreLike): The Plate store, for the layout and
+            the field names.
+        attrs (dict): Root attributes of the Plate store.
+        kwargs (dict): omero-cli-zarr options, including ``uri`` and ``name``.
+        label_paths (Mapping): Label store path per ``<row>/<column>/<field>``.
+        label_name (str): Name of the label, appended to each field name.
+
     Returns:
         tuple: The saved Plate and ``(image_id, store, None)`` per field.
+
+    Raises:
+        ValueError: A field has no label store.
     """
     plate_attrs = attrs["plate"]
     object_name = (
@@ -259,7 +321,7 @@ def register_label_plate(conn, store, attrs, kwargs, label_paths, label_name):
     return plate, fields
 
 
-def _is_label_uri(uri):
+def _is_label_uri(uri: str) -> bool:
     """Whether the URI points into the ``labels`` group of an OME-Zarr."""
     parts = urlsplit(str(uri).replace("\\", "/")).path.split("/")
     return any(
@@ -268,8 +330,21 @@ def _is_label_uri(uri):
     )
 
 
-def with_label_display(store, attrs, uri, image_path=None, is_label=False):
-    """Return ``attrs`` with label display defaults when it is a label."""
+def with_label_display(store: zarr.storage.StoreLike, attrs: dict, uri: str,
+                       image_path: Optional[str] = None,
+                       is_label: bool = False) -> dict:
+    """Return ``attrs`` with label display defaults when it is a label.
+
+    Args:
+        store (zarr.storage.StoreLike): Store holding the image.
+        attrs (dict): Attributes of the image group.
+        uri (str): Location of the store, to recognise ``labels`` paths.
+        image_path (str): Path of the image group inside the store.
+        is_label (bool): Treat the image as a label regardless of its path.
+
+    Returns:
+        dict: ``attrs`` itself for other images; otherwise a completed copy.
+    """
     parts = (image_path or "").strip("/").split("/")
     if not (is_label or _is_label_uri(uri) or "image-label" in attrs
             or "labels" in parts[:-1]):
@@ -364,8 +439,19 @@ def label_rendering_metadata(store, image_attrs, image_path=None,
     return attrs
 
 
-def set_image_metadata(conn, store, image_id, image_path=None):
-    """Save the channel wavelengths and plane times omero-cli-zarr omits."""
+def set_image_metadata(conn, store: zarr.storage.StoreLike, image_id: int,
+                       image_path: Optional[str] = None,
+                       plane_times: bool = True) -> None:
+    """Save the channel wavelengths and plane times omero-cli-zarr omits.
+
+    Args:
+        conn: Connection to OMERO.
+        store (zarr.storage.StoreLike): Store holding the image.
+        image_id (int): ID of the new Image.
+        image_path (str): Path of the image group inside the store.
+        plane_times (bool): Also save ``deltaT``; off for Images that got
+            PlaneInfo from OME-XML.
+    """
     attrs = load_attrs(store, image_path)
     omero_info = attrs.get("omero")
     wavelengths = (
@@ -373,6 +459,8 @@ def set_image_metadata(conn, store, image_id, image_path=None):
     )
     multiscales = attrs.get("multiscales") or [{}]
     delta_ts = multiscales[0].get("metadata", {}).get("deltaT", [])
+    if not plane_times:
+        delta_ts = []
     if not (any(wavelengths) or delta_ts):
         return
     image = conn.getObject("Image", image_id)
@@ -382,8 +470,14 @@ def set_image_metadata(conn, store, image_id, image_path=None):
         set_plane_delta_t(conn, image, delta_ts)
 
 
-def set_plane_delta_t(conn, image, delta_ts):
-    """Save PlaneInfo with ``deltaT`` in seconds for every plane."""
+def set_plane_delta_t(conn, image, delta_ts: list) -> None:
+    """Save PlaneInfo with ``deltaT`` in seconds for every plane.
+
+    Args:
+        conn: Connection to OMERO.
+        image (ImageWrapper): The Image.
+        delta_ts (list): Seconds per time point; missing ones get 0.
+    """
     pixels_id = image.getPrimaryPixels().getId()
     plane_infos = []
     for the_t in range(image.getSizeT()):
@@ -437,8 +531,16 @@ def _channel_wavelength(entry, kind):
         return None
 
 
-def channel_wavelengths(omero_attrs):
-    """Return the valid wavelengths of each channel, in channel order."""
+def channel_wavelengths(omero_attrs: dict) -> list:
+    """Return the valid wavelengths of each channel, in channel order.
+
+    Args:
+        omero_attrs (dict): The ``omero`` attributes of an image.
+
+    Returns:
+        list[dict]: Per channel, ``excitationWave`` and ``emissionWave``
+        lengths in nanometres where valid; invalid values are logged.
+    """
     values = []
     for entry in omero_attrs.get("channels", []):
         wavelengths = {}
@@ -451,8 +553,14 @@ def channel_wavelengths(omero_attrs):
     return values
 
 
-def save_channel_wavelengths(conn, image, values):
-    """Save per-channel wavelengths from :func:`channel_wavelengths`."""
+def save_channel_wavelengths(conn, image, values: list) -> None:
+    """Save per-channel wavelengths from :func:`channel_wavelengths`.
+
+    Args:
+        conn: Connection to OMERO.
+        image (ImageWrapper): The Image whose LogicalChannels change.
+        values (list): Output of :func:`channel_wavelengths`.
+    """
     changed = []
     for channel, wavelengths in zip(image.getChannels(noRE=True), values):
         if wavelengths:
@@ -464,64 +572,75 @@ def save_channel_wavelengths(conn, image, values):
         conn.getUpdateService().saveAndReturnArray(changed)
 
 
-def set_channel_wavelengths(conn, image, omero_attrs):
-    """Save supplied physical channel metadata without opening pixel data."""
-    values = channel_wavelengths(omero_attrs)
-    if any(values):
-        save_channel_wavelengths(conn, image, values)
+def _target_id(value: str) -> int:
+    """Return the ID of ``<Type>:<id>`` or ``<id>``."""
+    return int(str(value).split(":")[-1])
 
 
-def link_to_target(args, conn, obj):
+def _screen_for_plate(conn, target: str):
+    """Return the target Screen, or one named after a target Dataset.
+
+    Import orders for a Plate may name a Dataset; the Plate then goes into a
+    Screen of the same name, which is created when missing.
+    """
+    target_id = _target_id(target)
+    screen = conn.getObject("Screen", attributes={"id": target_id})
+    if screen is not None:
+        return screen
+    dataset = conn.getObject("Dataset", attributes={"id": target_id})
+    if dataset is None:
+        return None
+    name = dataset.getName()
+    screen = conn.getObject("Screen", attributes={"name": name})
+    if screen is not None:
+        logger.info(f"Plate target is Dataset {target_id}; using Screen "
+                    f"{screen.getId()} named {name!r}")
+        return screen
+    new_screen = omero.model.ScreenI()
+    new_screen.name = rstring(name)
+    saved = conn.getUpdateService().saveAndReturnObject(new_screen)
+    logger.info(f"Plate target is Dataset {target_id}; created Screen "
+                f"{saved.getId().getValue()} named {name!r}")
+    return conn.getObject("Screen", saved.getId().getValue())
+
+
+def link_to_target(conn, obj, target: Optional[str] = None,
+                   target_by_name: Optional[str] = None) -> bool:
+    """Link a new Image to a Dataset, or a new Plate to a Screen.
+
+    Args:
+        conn: Connection of the owner of ``obj``.
+        obj (ImageI | PlateI): The new object.
+        target (str): ID of the Dataset or Screen, optionally prefixed
+            ``Dataset:`` or ``Screen:``. For a Plate, a Dataset ID links it
+            to a Screen of the same name.
+        target_by_name (str): Name of the container, when ``target`` is unset.
+
+    Returns:
+        bool: Whether the object was linked.
+    """
     is_plate = isinstance(obj, omero.model.PlateI)
-
-    target = None
-    if args.target:
-        if is_plate:
-            screen_id = args.target
-            if screen_id.startswith("Screen:"):
-                screen_id = screen_id.split(":")[1]
-            target = conn.getObject("Screen", attributes={'id': int(screen_id)})
-            if target is None:
-                # If target screen not found, check if it's a Dataset ID
-                ds = conn.getObject("Dataset", attributes={'id': int(screen_id)})
-                if ds:
-                    ds_name = ds.getName()
-                    print(f"Target is Dataset '{ds_name}' (ID {screen_id}) but registering a Plate. Finding or creating a Screen with name '{ds_name}'...")
-                    # Find if a Screen with same name exists
-                    existing_screen = conn.getObject("Screen", attributes={'name': ds_name})
-                    if existing_screen:
-                        target = existing_screen
-                        print(f"Found existing Screen '{ds_name}' (ID {target.getId()})")
-                    else:
-                        new_screen = omero.model.ScreenI()
-                        new_screen.name = rstring(ds_name)
-                        saved_screen = conn.getUpdateService().saveAndReturnObject(new_screen)
-                        target = conn.getObject("Screen", saved_screen.getId().getValue())
-                        print(f"Created new Screen '{ds_name}' (ID {target.getId()})")
-        else:
-            dataset_id = args.target
-            if dataset_id.startswith("Dataset:"):
-                dataset_id = dataset_id.split(":")[1]
-            target = conn.getObject("Dataset", attributes={'id': int(dataset_id)})
+    kind = "Screen" if is_plate else "Dataset"
+    if target and is_plate:
+        container = _screen_for_plate(conn, target)
+    elif target:
+        container = conn.getObject("Dataset", attributes={"id": _target_id(target)})
     else:
-        if is_plate:
-            target = conn.getObject("Screen", attributes={'name': args.target_by_name})
-        else:
-            target = conn.getObject("Dataset", attributes={'name': args.target_by_name})
-
-    if target is None:
-        print("Target not found")
-        return
-
+        container = conn.getObject(kind, attributes={"name": target_by_name})
+    object_type = "Plate" if is_plate else "Image"
+    if container is None:
+        logger.warning(f"{kind} {target or target_by_name!r} not found; "
+                       f"{object_type} {obj.getId().getValue()} is not linked")
+        return False
     if is_plate:
         link = omero.model.ScreenPlateLinkI()
-        link.parent = omero.model.ScreenI(target.getId(), False)
+        link.parent = omero.model.ScreenI(container.getId(), False)
         link.child = omero.model.PlateI(obj.getId(), False)
-        conn.getUpdateService().saveObject(link)
-        print("Linked to Screen", target.getId())
     else:
         link = omero.model.DatasetImageLinkI()
-        link.parent = omero.model.DatasetI(target.getId(), False)
+        link.parent = omero.model.DatasetI(container.getId(), False)
         link.child = omero.model.ImageI(obj.getId(), False)
-        conn.getUpdateService().saveObject(link)
-        print("Linked to Dataset", target.getId())
+    conn.getUpdateService().saveObject(link)
+    logger.info(f"Linked {object_type} {obj.getId().getValue()} to {kind} "
+                f"{container.getId()}")
+    return True

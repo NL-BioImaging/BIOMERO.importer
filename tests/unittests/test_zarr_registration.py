@@ -147,6 +147,8 @@ def test_bioformats2raw_with_ome_xml_returns_model_objects(
     assert [obj.getId().getValue() for obj in objs] == [7]
     wrapper.setName.assert_called_once_with("b2r [0]")
     assert metadata.call_args.args[2:] == (7, "0")
+    # PlaneInfo comes from the OME-XML import; deltaT would duplicate it.
+    assert metadata.call_args.kwargs == {"plane_times": False}
 
 
 @pytest.mark.parametrize("zarr_format", [2, 3])
@@ -323,5 +325,76 @@ def test_import_zarr_returns_ids_and_links_to_the_target(monkeypatch):
     ids, is_plate = importer.import_zarr(conn, uri="/data/a.zarr", target=5)
 
     assert ids == [7, 8] and is_plate is False
-    assert [c.args[0].target for c in link.call_args_list] == ["5", "5"]
-    assert [c.args[2] for c in link.call_args_list] == images
+    assert [c.kwargs["target"] for c in link.call_args_list] == ["5", "5"]
+    assert [c.args[1] for c in link.call_args_list] == images
+
+
+def test_label_plate_links_fields_to_acquisitions_and_skips_repeated_wells(
+        tmp_path, monkeypatch):
+    path = tmp_path / "plate.ome.zarr"
+    root = write_plate(path, 2, {"A/1": 2})
+    attrs = dict(root.attrs)
+    attrs["plate"]["wells"].append(dict(attrs["plate"]["wells"][0]))
+    attrs["plate"]["acquisitions"] = [{"id": 5}, {"id": 6}]
+    root.attrs.update(attrs)
+    well = root["A/1"]
+    well.attrs.update({"well": {"images": [
+        {"path": "0", "acquisition": 6}, {"path": "1", "acquisition": 99}]}})
+    labels = {}
+    for field in ("0", "1"):
+        labels[f"A/1/{field}"] = tmp_path / f"cells{field}.zarr"
+        write_image(zarr.open_group(str(labels[f"A/1/{field}"]), mode="w",
+                                    zarr_format=2), 2)
+    image_ids = iter(range(21, 30))
+    monkeypatch.setattr(zarr_import, "create_image", lambda *args: (
+        ImageI(next(image_ids), True), None))
+    monkeypatch.setattr(zarr_import, "load_families", lambda conn: [])
+    monkeypatch.setattr(zarr_import, "load_models", lambda conn: [])
+    monkeypatch.setattr(register, "set_image_metadata", MagicMock())
+    conn = MagicMock()
+    update = conn.getUpdateService()
+    update.saveAndReturnObject.return_value = PlateI(9, True)
+    conn.getObject.return_value.listPlateAcquisitions.return_value = [
+        SimpleNamespace(id=50), SimpleNamespace(id=60)]
+
+    register.register_zarr(conn, str(path), plate_label_paths=labels,
+                           plate_label_name="cells")
+
+    update.saveObject.assert_called_once()  # the repeated well is skipped
+    samples = update.saveObject.call_args.args[0].copyWellSamples()
+    assert [s.image.id.val for s in samples] == [21, 22]
+    assert samples[0].plateAcquisition.id.val == 60
+    assert samples[1].plateAcquisition is None
+
+
+def test_plate_sent_to_a_dataset_goes_to_the_screen_of_that_name():
+    conn = MagicMock()
+    dataset = MagicMock()
+    dataset.getName.return_value = "Results"
+    screen = MagicMock()
+    screen.getId.return_value = 77
+
+    def get_object(kind, *args, attributes=None):
+        if kind == "Screen" and attributes == {"name": "Results"}:
+            return screen
+        if kind == "Dataset" and attributes == {"id": 5}:
+            return dataset
+        return None
+
+    conn.getObject.side_effect = get_object
+
+    assert register.link_to_target(conn, PlateI(9, False), target="5")
+
+    link = conn.getUpdateService().saveObject.call_args.args[0]
+    assert (link.parent.id.val, link.child.id.val) == (77, 9)
+
+
+def test_missing_target_is_logged_and_not_linked(caplog):
+    conn = MagicMock()
+    conn.getObject.return_value = None
+
+    assert not register.link_to_target(conn, ImageI(7, False),
+                                       target="Dataset:5")
+
+    conn.getUpdateService().saveObject.assert_not_called()
+    assert "Image 7 is not linked" in caplog.text

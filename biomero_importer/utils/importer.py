@@ -139,17 +139,25 @@ def omero_connection_keepalive(
             )
 
 
+ENV_USE_REGISTER_ZARR = "USE_REGISTER_ZARR"
 _TRUE_VALUES = ("true", "1", "yes", "on")
 _FALSE_VALUES = ("false", "0", "no", "off", "")
 
 
-def use_register_zarr(config):
+def use_register_zarr(config: dict) -> bool:
     """Whether Zarr stores are registered in place rather than imported.
 
-    ``USE_REGISTER_ZARR`` overrides the ``use_register_zarr`` setting. Both
-    accept true/false, 1/0, yes/no and on/off in any case; the default is on.
+    Args:
+        config (dict): Importer settings; ``use_register_zarr`` is read when
+            the ``USE_REGISTER_ZARR`` environment variable is unset.
+
+    Returns:
+        bool: The setting. Both sources accept true/false, 1/0, yes/no and
+        on/off in any case; an invalid value logs a warning and keeps the
+        default, on.
     """
-    value = os.getenv("USE_REGISTER_ZARR", config.get("use_register_zarr", True))
+    value = os.getenv(
+        ENV_USE_REGISTER_ZARR, config.get("use_register_zarr", True))
     if isinstance(value, bool):
         return value
     text = str(value).strip().lower()
@@ -158,8 +166,8 @@ def use_register_zarr(config):
     if text in _FALSE_VALUES:
         return False
     logging.getLogger(__name__).warning(
-        "Ignoring invalid USE_REGISTER_ZARR value %r; Zarr registration "
-        "stays on", value,
+        f"Ignoring invalid {ENV_USE_REGISTER_ZARR} value {value!r}; "
+        f"Zarr registration stays on"
     )
     return True
 
@@ -767,7 +775,6 @@ class DataPackageImporter:
         # replaced BioNGFF/omero-import-utils metadata/register.py);
         # register.py adds the BIOMERO parts.
         from .register import link_to_target, register_zarr
-        from types import SimpleNamespace
 
         logical_uri = str(uri)
         file_title = _zarr_import_title(uri)
@@ -815,9 +822,12 @@ class DataPackageImporter:
         )
 
         if target or target_by_name:
-            args = SimpleNamespace(target=str(target), target_by_name=target_by_name)
             for obj in objs:
-                link_to_target(args, conn, obj)
+                link_to_target(
+                    conn, obj,
+                    target=str(target) if target else None,
+                    target_by_name=target_by_name,
+                )
 
         if shallow_registration is not None:
             from biomero_schema.zarr import SHALLOW_COLLECTION_NAMESPACE

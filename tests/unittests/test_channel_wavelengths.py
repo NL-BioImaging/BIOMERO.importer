@@ -88,11 +88,8 @@ def test_registration_persists_channel_wavelengths_without_changing_store(
     {"excitation_wavelength": 488, "excitation_wavelength_unit": "pixels"},
     {"excitation_wavelength": 488, "excitation_wavelength_unit": "unknown"},
 ])
-def test_absent_or_invalid_wavelength_does_not_fetch_or_update_channels(entry):
-    conn, image, _, _, _ = channel_context(1)
-    register.set_channel_wavelengths(conn, image, {"channels": [entry]})
-    image.getChannels.assert_not_called()
-    conn.getUpdateService().saveAndReturnArray.assert_not_called()
+def test_absent_or_invalid_wavelength_is_not_kept(entry):
+    assert not any(register.channel_wavelengths({"channels": [entry]}))
 
 
 @pytest.mark.parametrize("unit", ["um", "\u00b5m", "\u03bcm", "MICROMETER"])
@@ -104,7 +101,8 @@ def test_unit_conversion_preserves_unspecified_channel_metadata(unit):
         {"label": "Unspecified"},
     ]}
     before = deepcopy(metadata)
-    register.set_channel_wavelengths(conn, image, metadata)
+    register.save_channel_wavelengths(
+        conn, image, register.channel_wavelengths(metadata))
     assert logical[0].excitationWave.getValue() == pytest.approx(488)
     assert logical[0].emissionWave.getValue() == 650
     assert logical[1].excitationWave is None
@@ -116,9 +114,11 @@ def test_unit_conversion_preserves_unspecified_channel_metadata(unit):
 
 def test_invalid_value_does_not_discard_other_valid_wavelength(caplog):
     conn, image, logical, _, _ = channel_context(1)
-    register.set_channel_wavelengths(conn, image, {"channels": [{
-        "excitation_wavelength": "not a number", "emission_wavelength": 520,
-    }]})
+    register.save_channel_wavelengths(
+        conn, image, register.channel_wavelengths({"channels": [{
+            "excitation_wavelength": "not a number",
+            "emission_wavelength": 520,
+        }]}))
     assert logical[0].excitationWave is None
     assert logical[0].emissionWave.getValue() == 520
     assert "wavelength" in caplog.text.lower()
