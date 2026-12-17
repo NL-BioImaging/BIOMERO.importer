@@ -38,6 +38,12 @@ separate when using rootless Podman VFS.
 
 ## Shared data
 
+The importer only accepts orders whose files are local paths inside its import
+folders, and fails other orders before preprocessing or registration. The
+folders, the optional `allowed_import_roots` and `ALLOWED_IMPORT_ROOTS` are
+described in [Administration](administration.md). Remote (URL) sources are not
+accepted in orders; `import_zarr` reads local stores only.
+
 In-place registration requires consistent paths and permissions between the
 importer and OMERO. Canonical pixels referenced by shallow results must remain
 available. Do not rename or delete those sources as routine cleanup.
