@@ -165,7 +165,17 @@ def allowed_import_roots(config):
     return [root for root in dict.fromkeys(roots) if root]
 
 
-def _contains(root, path):
+def _contains(root: str, path: str) -> bool:
+    """Return whether ``path`` lies inside ``root``.
+
+    Args:
+        root: Folder to test against.
+        path: Path to test.
+
+    Returns:
+        bool: True when ``path`` is ``root`` or below it; False when the two
+        cannot be compared (different drives, or absolute and relative mixed).
+    """
     root = os.path.normcase(root)
     try:
         return os.path.commonpath([root, os.path.normcase(path)]) == root
@@ -175,7 +185,9 @@ def _contains(root, path):
 
 
 @functools.lru_cache(maxsize=None)
-def parse_allowed_import_roots(value, mount_paths=()):
+def parse_allowed_import_roots(
+    value: str, mount_paths: tuple = ()
+) -> tuple:
     """Parse the ALLOWED_IMPORT_ROOTS variable into resolved folder paths.
 
     Entries are separated by ``os.pathsep`` (``:`` on Linux). Commas are not
@@ -185,6 +197,10 @@ def parse_allowed_import_roots(value, mount_paths=()):
     one of ``mount_paths`` are ignored with a warning, so a mistake never
     allows more than intended. Results are cached, so each warning is
     logged once.
+
+    Args:
+        value: Raw ALLOWED_IMPORT_ROOTS value, or empty for none.
+        mount_paths: Import folders that entries must not equal or contain.
 
     Returns:
         tuple[str, ...]: The accepted folders, with symbolic links resolved.
@@ -236,13 +252,23 @@ def allowed_link_targets(config):
     ))
 
 
-def is_allowed_import_path(path, roots, link_targets=()):
+def is_allowed_import_path(
+    path: str, roots: tuple, link_targets: tuple = ()
+) -> bool:
     """Return whether an order file is a local path inside one of ``roots``.
 
     URLs and relative paths are refused, so an order cannot make the importer
     read a remote store. The normalised path must lie inside one of
     ``roots``; after resolving symbolic links it must lie inside one of
     ``roots`` or ``link_targets`` (resolved folders).
+
+    Args:
+        path: Order file path.
+        roots: Import folders the path must lie in.
+        link_targets: Resolved folders that symbolic links may point to.
+
+    Returns:
+        bool: True when the file is allowed.
     """
     if (
         not isinstance(path, str)

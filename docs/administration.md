@@ -11,8 +11,8 @@ ingest_tracking_db: "postgresql://user:password@host:port/database"
 # OMERO connection (set via environment variables)
 # OMERO_HOST, OMERO_USER, OMERO_PASSWORD, OMERO_PORT
 
-# Import mount. Order files must lie inside it, IMPORT_MOUNT_PATH,
-# UPLOADER_DESTINATION_DIR or one of allowed_import_roots.
+# Import mount. Order files must lie inside it, inside IMPORT_MOUNT_PATH
+# or UPLOADER_DESTINATION_DIR, or inside one of the allowed_import_roots.
 base_dir: /data
 # Optional extra folders that import orders may reference
 # allowed_import_roots: [/mnt/extra-storage]
