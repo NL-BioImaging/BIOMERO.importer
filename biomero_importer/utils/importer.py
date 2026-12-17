@@ -167,7 +167,11 @@ def allowed_import_roots(config):
 
 def _contains(root, path):
     root = os.path.normcase(root)
-    return os.path.commonpath([root, os.path.normcase(path)]) == root
+    try:
+        return os.path.commonpath([root, os.path.normcase(path)]) == root
+    except ValueError:
+        # Different drives on Windows, or a mix of absolute and relative.
+        return False
 
 
 @functools.lru_cache(maxsize=None)
@@ -208,6 +212,12 @@ def parse_allowed_import_roots(value, mount_paths=()):
                 "Ignoring ALLOWED_IMPORT_ROOTS entry %r: %s", entry, reason
             )
             continue
+        if any(_contains(mount, resolved) for mount in mounts):
+            logger.warning(
+                "ALLOWED_IMPORT_ROOTS entry %r lies inside the import mount: "
+                "links in any group folder may reach it",
+                entry,
+            )
         if resolved not in roots:
             roots.append(resolved)
     return tuple(roots)

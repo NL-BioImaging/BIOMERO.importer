@@ -55,7 +55,7 @@ The system uses these environment variables:
 - `ALLOWED_IMPORT_ROOTS`: Folders, separated by `:`, that symbolic links inside
   the import folders may point to (default: empty, links must stay inside).
   Set the same value in OMERO.biomero; see
-  [group folder mappings](https://nl-bioimaging.github.io/NL-BIOMERO/latest/sysadmin/omero-biomero-admin.html#group-folder-mappings).
+  [storage joined with links](https://nl-bioimaging.github.io/NL-BIOMERO/latest/sysadmin/omero-biomero-admin.html#linked-storage).
 - `PODMAN_USERNS_MODE`: Set to "keep-id" for Linux user namespace mapping in preprocessing
 - `PROCESSED_DATA_FOLDER`: Subfolder name for preprocessing outputs and canonical
   Zarr storage (default: `.processed` when the variable is unset or empty).
