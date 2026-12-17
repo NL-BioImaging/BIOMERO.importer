@@ -261,3 +261,39 @@ def test_order_through_listed_link_proceeds(monkeypatch, linked):
 
     gateway.assert_called()
     assert "Description" not in importer.data_package
+
+
+def test_filesystem_root_is_ignored_with_a_warning(caplog):
+    module.parse_allowed_import_roots.cache_clear()
+    with caplog.at_level("WARNING", logger=module.__name__):
+        assert module.parse_allowed_import_roots(os.path.abspath(os.sep)) == ()
+    assert len(caplog.records) == 1
+    module.parse_allowed_import_roots.cache_clear()
+
+
+def test_entry_inside_the_mount_is_accepted_with_a_warning(tmp_path, caplog):
+    module.parse_allowed_import_roots.cache_clear()
+    mount = tmp_path / "data"
+    inside = os.path.realpath(mount / "shared")
+    with caplog.at_level("WARNING", logger=module.__name__):
+        assert module.parse_allowed_import_roots(
+            inside, (str(mount),)
+        ) == (inside,)
+    assert len(caplog.records) == 1
+    module.parse_allowed_import_roots.cache_clear()
+
+
+def test_link_to_folder_that_is_not_listed_is_refused(monkeypatch, linked, tmp_path):
+    mount, storage = linked
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.setenv("ALLOWED_IMPORT_ROOTS", str(other))
+    config = {"base_dir": str(mount)}
+
+    assert not check(str(mount / "group" / "proj" / "p.tif"), config)
+    assert not check(str(mount / "grpL" / "l.tif"), config)
+
+
+def test_containment_across_drives_is_false():
+    # commonpath raises ValueError for paths on different Windows drives.
+    assert module._contains("C:\\data" if os.name == "nt" else "/data", "relative") is False
