@@ -52,6 +52,10 @@ The system uses these environment variables:
 - `IMPORT_MOUNT_PATH`: Import mount path; order files may lie inside it.
 - `UPLOADER_DESTINATION_DIR`: OMERO.biomero's web-upload folder as mounted in
   the importer (default: `/tus_destination`); order files may lie inside it.
+- `ALLOWED_IMPORT_ROOTS`: Folders, separated by `:`, that symbolic links inside
+  the import folders may point to (default: empty, links must stay inside).
+  Set the same value in OMERO.biomero; see
+  [group folder mappings](https://nl-bioimaging.github.io/NL-BIOMERO/latest/sysadmin/omero-biomero-admin.html#group-folder-mappings).
 - `PODMAN_USERNS_MODE`: Set to "keep-id" for Linux user namespace mapping in preprocessing
 - `PROCESSED_DATA_FOLDER`: Subfolder name for preprocessing outputs and canonical
   Zarr storage (default: `.processed` when the variable is unset or empty).

@@ -138,3 +138,126 @@ def test_import_zarr_never_opens_a_remote_store(monkeypatch, uri):
         importer.import_zarr(conn, uri=uri, target=1)
 
     from_url.assert_not_called()
+
+
+def link_folder(target, link):
+    """Link ``link`` to folder ``target``; junction on Windows, else skip."""
+    try:
+        os.symlink(target, link, target_is_directory=True)
+        return
+    except (OSError, NotImplementedError):
+        pass
+    if os.name == "nt":
+        try:
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(link))
+            return
+        except (ImportError, OSError):
+            pass
+    pytest.skip("symbolic links unavailable")
+
+
+@pytest.fixture
+def linked(roots, tmp_path):
+    """Setup (a): a group folder that is a link; (b): a link inside one."""
+    mount, _ = roots
+    storage = tmp_path / "nfs"
+    (storage / "grpL").mkdir(parents=True)
+    (storage / "proj").mkdir()
+    link_folder(storage / "grpL", mount / "grpL")
+    link_folder(storage / "proj", mount / "group" / "proj")
+    module.parse_allowed_import_roots.cache_clear()
+    yield mount, storage
+    module.parse_allowed_import_roots.cache_clear()
+
+
+def check(path, config):
+    roots = module.allowed_import_roots(config)
+    return module.is_allowed_import_path(
+        path, roots, module.allowed_link_targets(config)
+    )
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_linked_storage_needs_allowed_import_roots(monkeypatch, linked, enabled):
+    mount, storage = linked
+    if enabled:
+        monkeypatch.setenv("ALLOWED_IMPORT_ROOTS", str(storage))
+    else:
+        monkeypatch.delenv("ALLOWED_IMPORT_ROOTS", raising=False)
+    config = {"base_dir": str(mount)}
+
+    assert check(str(mount / "grpL" / "l.tif"), config) is enabled
+    assert check(str(mount / "group" / "proj" / "p.tif"), config) is enabled
+    assert check(str(mount / "group" / "a.tif"), config)
+
+
+def test_listed_folder_cannot_be_named_directly(monkeypatch, linked):
+    mount, storage = linked
+    monkeypatch.setenv("ALLOWED_IMPORT_ROOTS", str(storage))
+    config = {"base_dir": str(mount)}
+
+    assert not check(str(storage / "proj" / "p.tif"), config)
+    assert not check(str(mount / ".." / "nfs" / "proj" / "p.tif"), config)
+
+
+def test_settings_roots_and_environment_are_merged(monkeypatch, linked, tmp_path):
+    mount, storage = linked
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    link_folder(extra, mount / "group" / "extra")
+    monkeypatch.setenv("ALLOWED_IMPORT_ROOTS", str(storage / "proj"))
+    config = {"base_dir": str(mount), "allowed_import_roots": [str(extra)]}
+
+    # settings.yml folders may be named directly and linked to.
+    assert check(str(extra / "e.tif"), config)
+    assert check(str(mount / "group" / "extra" / "e.tif"), config)
+    # Environment folders only through links.
+    assert check(str(mount / "group" / "proj" / "p.tif"), config)
+    assert not check(str(mount / "grpL" / "l.tif"), config)
+
+
+def test_invalid_entries_are_ignored_with_a_warning(monkeypatch, linked, caplog):
+    mount, storage = linked
+    monkeypatch.chdir(storage)
+    monkeypatch.setenv("IMPORT_MOUNT_PATH", str(mount))
+    monkeypatch.setenv(
+        "ALLOWED_IMPORT_ROOTS",
+        os.pathsep.join(
+            ["proj", "", os.path.abspath(os.sep), str(mount), str(mount.parent)]
+        ),
+    )
+    config = {"base_dir": str(mount / "group")}
+
+    with caplog.at_level("WARNING", logger=module.__name__):
+        assert module.allowed_link_targets(config) == []
+    assert len(caplog.records) == 4
+    assert not check(str(mount / "group" / "proj" / "p.tif"), config)
+
+
+def test_unset_or_empty_gives_no_link_targets(monkeypatch, caplog):
+    module.parse_allowed_import_roots.cache_clear()
+    for value in (None, "", "  "):
+        if value is None:
+            monkeypatch.delenv("ALLOWED_IMPORT_ROOTS", raising=False)
+        else:
+            monkeypatch.setenv("ALLOWED_IMPORT_ROOTS", value)
+        with caplog.at_level("WARNING", logger=module.__name__):
+            assert module.allowed_link_targets({"base_dir": "/data"}) == []
+    assert caplog.records == []
+
+
+def test_order_through_listed_link_proceeds(monkeypatch, linked):
+    mount, storage = linked
+    monkeypatch.setenv("ALLOWED_IMPORT_ROOTS", str(storage))
+    importer, gateway = make_importer(
+        monkeypatch, [str(mount / "group" / "proj" / "p.tif")],
+        {"base_dir": str(mount)},
+    )
+    gateway.return_value.__enter__.return_value.connect.return_value = False
+
+    importer.import_data_package()
+
+    gateway.assert_called()
+    assert "Description" not in importer.data_package
