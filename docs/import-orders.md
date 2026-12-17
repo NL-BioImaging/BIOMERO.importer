@@ -30,7 +30,15 @@ uncertain. Inspect the existing UUID before submitting again, and preserve the
 same order identity in your caller's recovery state. The API itself is not an
 idempotent requeue endpoint and does not repair partial OMERO registrations.
 
-## OME-Zarr channel metadata
+## OME-Zarr channel and plane metadata
+
+Zarr registration creates the Images and Plates with
+[omero-cli-zarr](https://github.com/ome/omero-cli-zarr), then sets the
+metadata below, which omero-cli-zarr does not set. If that step fails, the
+order fails with the IDs of the registered objects and a note not to
+reimport them; repair their metadata instead.
+
+### Channel wavelengths
 
 Image and Plate registration copies available channel excitation and emission
 wavelengths from `omero.channels` into OMERO. Use `excitation_wavelength` and
@@ -41,6 +49,14 @@ nanometres for storage. Camel-case and OME-style names such as
 
 Missing wavelengths leave existing metadata intact. Invalid values are skipped
 with a warning. Copying this metadata does not read or change pixel data.
+
+### Plane times and Z size
+
+- `deltaT`: values in `multiscales[0].metadata.deltaT`, one per time point in
+  seconds, are stored as the `deltaT` of every plane at that time point.
+  Missing time points get 0.
+- Physical size Z stays empty when the Zarr gives Z a scale of 1 without a
+  unit, because that is a default rather than a measured spacing.
 
 ## Example scripts
 
