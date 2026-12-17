@@ -28,7 +28,9 @@ BIOMERO needs on top of it:
 - display defaults for label images;
 - Plates whose fields are backed by label stores (shallow label results);
 - linking, with a Dataset-to-Screen fallback for Plates;
-- channel wavelengths and PlaneInfo ``deltaT``.
+- channel wavelengths, PlaneInfo ``deltaT`` and an empty physical size Z
+  where the Zarr gives no unit, saved after registration by
+  :func:`set_registered_metadata`.
 """
 
 from copy import deepcopy
@@ -53,6 +55,9 @@ except ImportError as error:  # depends on the installed extras
     ) from error
 
 logger = logging.getLogger(__name__)
+
+# Objects loaded or saved per OMERO call when setting metadata.
+BATCH_SIZE = 500
 
 load_attrs = zarr_import.load_attrs
 
@@ -86,8 +91,10 @@ def register_zarr(conn, uri, name=None, endpoint=None, nosignrequest=False,
         plate_label_name (str): Name of that label; set for label Plates.
 
     Returns:
-        tuple[list, dict]: The new ``omero.model`` Images or Plate, not yet
-        linked to a container, and the root attributes of the store.
+        tuple[list, dict, list]: The new ``omero.model`` Images or Plate, not
+        yet linked to a container; the root attributes of the store; and
+        ``(image_id, store, image_path)`` per Image for
+        :func:`set_registered_metadata`.
     """
     uri = str(uri)
     zarr_import.validate_endpoint(endpoint)
@@ -111,9 +118,7 @@ def register_zarr(conn, uri, name=None, endpoint=None, nosignrequest=False,
                 conn, store, attrs, {**kwargs, "uri": uri},
             )
             fields = plate_fields(conn, store, attrs, plate.getId().getValue())
-        for image_id, field_store, image_path in fields:
-            set_image_metadata(conn, field_store, image_id, image_path)
-        return [plate], attrs
+        return [plate], attrs, fields
 
     if attrs.get("bioformats2raw.layout") == 3:
         images = zarr_import.import_zarr(conn, uri, **kwargs)
@@ -124,9 +129,9 @@ def register_zarr(conn, uri, name=None, endpoint=None, nosignrequest=False,
             conn, store, {**kwargs, "uri": uri}, image_attrs,
         )]
         paths = [None]
-    for image, image_path in zip(images, paths):
-        set_image_metadata(conn, store, image.getId().getValue(), image_path)
-    return images, attrs
+    fields = [(image.getId().getValue(), store, image_path)
+              for image, image_path in zip(images, paths)]
+    return images, attrs, fields
 
 
 def _well_samples(store, plate_attrs):
@@ -364,28 +369,87 @@ def label_rendering_metadata(store, image_attrs, image_path=None,
     return attrs
 
 
-def set_image_metadata(conn, store, image_id, image_path=None):
-    """Save the channel wavelengths and plane times omero-cli-zarr omits."""
-    attrs = load_attrs(store, image_path)
+def _chunks(values):
+    size = BATCH_SIZE
+    for start in range(0, len(values), size):
+        yield values[start:start + size]
+
+
+def _unitless_unit_z(attrs):
+    """Whether the Zarr gives Z a scale of 1 without a unit.
+
+    omero-cli-zarr stores that as "1 pixel"; BIOMERO leaves Z empty, as a
+    plain default scale says nothing about the Z spacing.
+    """
+    multiscale = (attrs.get("multiscales") or [{}])[0]
+    axes = multiscale.get("axes") or []
+    datasets = multiscale.get("datasets") or [{}]
+    for transform in datasets[0].get("coordinateTransformations", []):
+        if transform.get("type") != "scale":
+            continue
+        for axis, value in zip(axes, transform.get("scale", [])):
+            if isinstance(axis, dict) and axis.get("name") == "z":
+                return value == 1 and not axis.get("unit")
+    return False
+
+
+def image_metadata(attrs):
+    """Return the wavelengths, ``deltaT`` values and Z flag of one image."""
     omero_info = attrs.get("omero")
     wavelengths = (
         channel_wavelengths(omero_info) if isinstance(omero_info, dict) else []
     )
     multiscales = attrs.get("multiscales") or [{}]
     delta_ts = multiscales[0].get("metadata", {}).get("deltaT", [])
-    if not (any(wavelengths) or delta_ts):
+    return wavelengths, delta_ts, _unitless_unit_z(attrs)
+
+
+def set_registered_metadata(conn, fields):
+    """Save the metadata omero-cli-zarr does not set on new Images.
+
+    Sets channel excitation and emission wavelengths, PlaneInfo ``deltaT``
+    and an empty physical size Z where the Zarr gives no unit. Images are
+    loaded and saved in batches of :data:`BATCH_SIZE`.
+
+    Args:
+        fields (list): ``(image_id, store, image_path)`` per Image, as
+            :func:`register_zarr` returns them.
+    """
+    wanted = {}
+    for image_id, store, image_path in fields:
+        wavelengths, delta_ts, clear_z = image_metadata(
+            load_attrs(store, image_path))
+        if any(wavelengths) or delta_ts or clear_z:
+            wanted[image_id] = (wavelengths, delta_ts, clear_z)
+    if not wanted:
         return
-    image = conn.getObject("Image", image_id)
-    if any(wavelengths):
-        save_channel_wavelengths(conn, image, wavelengths)
-    if delta_ts:
-        set_plane_delta_t(conn, image, delta_ts)
+    update_service = conn.getUpdateService()
+    pixels, details = [], []
+    for ids in _chunks(list(wanted)):
+        for image in conn.getObjects("Image", ids):
+            wavelengths, delta_ts, clear_z = wanted[image.getId()]
+            if any(wavelengths):
+                details.extend(logical_channels(image, wavelengths))
+            if delta_ts:
+                details.extend(plane_infos(image, delta_ts))
+            if clear_z:
+                primary = image.getPrimaryPixels()._obj
+                primary.setPhysicalSizeZ(None)
+                pixels.append(primary)
+    for batch in (pixels, details):
+        for objects in _chunks(batch):
+            update_service.saveArray(objects)
 
 
-def set_plane_delta_t(conn, image, delta_ts):
-    """Save PlaneInfo with ``deltaT`` in seconds for every plane."""
+def set_image_metadata(conn, store, image_id, image_path=None):
+    """Save the metadata of one Image; see :func:`set_registered_metadata`."""
+    set_registered_metadata(conn, [(image_id, store, image_path)])
+
+
+def plane_infos(image, delta_ts):
+    """Return PlaneInfo with ``deltaT`` in seconds for every plane."""
     pixels_id = image.getPrimaryPixels().getId()
-    plane_infos = []
+    planes = []
     for the_t in range(image.getSizeT()):
         d_t = delta_ts[the_t] if the_t < len(delta_ts) else 0.0
         for the_c in range(image.getSizeC()):
@@ -396,8 +460,8 @@ def set_plane_delta_t(conn, image, delta_ts):
                 p_info.theT = rint(the_t)
                 p_info.deltaT = TimeI(d_t, UnitsTime.SECOND)
                 p_info.pixels = omero.model.PixelsI(pixels_id, False)
-                plane_infos.append(p_info)
-    conn.getUpdateService().saveAndReturnArray(plane_infos)
+                planes.append(p_info)
+    return planes
 
 
 def _channel_wavelength(entry, kind):
@@ -451,8 +515,8 @@ def channel_wavelengths(omero_attrs):
     return values
 
 
-def save_channel_wavelengths(conn, image, values):
-    """Save per-channel wavelengths from :func:`channel_wavelengths`."""
+def logical_channels(image, values):
+    """Return the LogicalChannels of ``image`` with wavelengths applied."""
     changed = []
     for channel, wavelengths in zip(image.getChannels(noRE=True), values):
         if wavelengths:
@@ -460,15 +524,16 @@ def save_channel_wavelengths(conn, image, values):
             for field, value in wavelengths.items():
                 setattr(logical, field, value)
             changed.append(logical)
-    if changed:
-        conn.getUpdateService().saveAndReturnArray(changed)
+    return changed
 
 
 def set_channel_wavelengths(conn, image, omero_attrs):
     """Save supplied physical channel metadata without opening pixel data."""
     values = channel_wavelengths(omero_attrs)
     if any(values):
-        save_channel_wavelengths(conn, image, values)
+        changed = logical_channels(image, values)
+        if changed:
+            conn.getUpdateService().saveAndReturnArray(changed)
 
 
 def link_to_target(args, conn, obj):

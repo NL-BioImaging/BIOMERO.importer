@@ -95,25 +95,23 @@ def test_image_is_created_by_upstream_without_linking(
                 zarr_format)
     created = ImageI(7, False)
     import_image = MagicMock(return_value=created)
-    metadata = MagicMock()
     monkeypatch.setattr(zarr_import, "import_image", import_image)
-    monkeypatch.setattr(register, "set_image_metadata", metadata)
 
-    objs, attrs = register.register_zarr(MagicMock(), str(path), name="title")
+    objs, attrs, fields = register.register_zarr(
+        MagicMock(), str(path), name="title")
 
     assert objs == [created] and "multiscales" in attrs
     kwargs = import_image.call_args.args[2]
     assert kwargs["uri"] == str(path) and kwargs["name"] == "title"
     assert kwargs["parseuri"] is False
     assert "target" not in kwargs
-    assert metadata.call_args.args[2:] == (7, None)
+    assert [(image_id, path) for image_id, _, path in fields] == [(7, None)]
 
 
 def test_remote_uri_keeps_s3_parsing(monkeypatch):
     import_image = MagicMock(return_value=ImageI(7, False))
     monkeypatch.setattr(register, "open_store", lambda *args: None)
     monkeypatch.setattr(register, "load_attrs", lambda *args: image_attrs())
-    monkeypatch.setattr(register, "set_image_metadata", MagicMock())
     monkeypatch.setattr(zarr_import, "import_image", import_image)
 
     register.register_zarr(MagicMock(), "https://example.org/data/a.zarr")
@@ -139,14 +137,12 @@ def test_bioformats2raw_with_ome_xml_returns_model_objects(
     wrapper = conn.getObject.return_value
     wrapper._obj = ImageI(7, True)
     wrapper.name = "METADATA.ome.xml [0]"
-    metadata = MagicMock()
-    monkeypatch.setattr(register, "set_image_metadata", metadata)
 
-    objs, _ = register.register_zarr(conn, str(path), name="b2r")
+    objs, _, fields = register.register_zarr(conn, str(path), name="b2r")
 
     assert [obj.getId().getValue() for obj in objs] == [7]
     wrapper.setName.assert_called_once_with("b2r [0]")
-    assert metadata.call_args.args[2:] == (7, "0")
+    assert [(image_id, path) for image_id, _, path in fields] == [(7, "0")]
 
 
 @pytest.mark.parametrize("zarr_format", [2, 3])
@@ -164,13 +160,11 @@ def test_bioformats2raw_without_ome_xml_registers_every_series(
         return next(created)
 
     monkeypatch.setattr(zarr_import, "import_image", import_image)
-    metadata = MagicMock()
-    monkeypatch.setattr(register, "set_image_metadata", metadata)
 
-    objs, _ = register.register_zarr(MagicMock(), str(path))
+    objs, _, fields = register.register_zarr(MagicMock(), str(path))
 
     assert [obj.getId().getValue() for obj in objs] == [7, 8]
-    assert [c.args[2:] for c in metadata.call_args_list] == [
+    assert [(image_id, path) for image_id, _, path in fields] == [
         (7, "0"), (8, "1")]
 
 
@@ -185,14 +179,12 @@ def test_plate_fields_get_their_metadata(tmp_path, monkeypatch, zarr_format):
         [rlong(0), rlong(0), rlong(11)], [rlong(0), rlong(0), rlong(12)],
         [rlong(1), rlong(1), rlong(13)],
     ]
-    metadata = MagicMock()
-    monkeypatch.setattr(register, "set_image_metadata", metadata)
 
-    objs, _ = register.register_zarr(conn, str(path), name="plate")
+    objs, _, fields = register.register_zarr(conn, str(path), name="plate")
 
     assert [obj.getId().getValue() for obj in objs] == [9]
     assert import_plate.call_args.args[3]["name"] == "plate"
-    assert [c.args[2:] for c in metadata.call_args_list] == [
+    assert [(image_id, path) for image_id, _, path in fields] == [
         (11, "A/1/0"), (12, "A/1/1"), (13, "B/2/0")]
 
 
@@ -225,10 +217,8 @@ def test_label_plate_reads_each_field_from_its_label_store(
     monkeypatch.setattr(zarr_import, "load_models", lambda conn: [])
     conn = MagicMock()
     conn.getUpdateService().saveAndReturnObject.return_value = PlateI(9, True)
-    metadata = MagicMock()
-    monkeypatch.setattr(register, "set_image_metadata", metadata)
 
-    objs, _ = register.register_zarr(
+    objs, _, fields = register.register_zarr(
         conn, str(path), name="plate [cells]",
         plate_label_paths={"A/1/0": label_path}, plate_label_name="cells",
     )
@@ -239,7 +229,9 @@ def test_label_plate_reads_each_field_from_its_label_store(
     assert attrs["omero"]["channels"][0]["label"] == "Labels"
     kwargs = create_image.call_args.args[6]
     assert kwargs["uri"] == str(label_path) and kwargs["parseuri"] is False
-    assert metadata.call_args.args[2:] == (21, None)
+    assert [(image_id, path) for image_id, _, path in fields] == [
+        (21, None)]
+    assert fields[0][1] is store
 
 
 def test_label_plate_requires_a_label_for_every_field(tmp_path, monkeypatch):
@@ -262,8 +254,12 @@ def test_plane_delta_t_is_saved_for_every_plane(tmp_path):
     group = zarr.open_group(str(path), mode="w", zarr_format=2)
     group.create_array("0", data=np.zeros((1, 1, 1, 2, 2), dtype=np.uint8))
     group.attrs.update(attrs)
+    attrs["multiscales"][0]["axes"][2]["unit"] = "micrometer"
+    group.attrs.update(attrs)
     conn = MagicMock()
-    image = conn.getObject.return_value
+    image = MagicMock()
+    conn.getObjects.return_value = [image]
+    image.getId.return_value = 42
     image.getSizeT.return_value = 3
     image.getSizeC.return_value = 1
     image.getSizeZ.return_value = 2
@@ -272,7 +268,9 @@ def test_plane_delta_t_is_saved_for_every_plane(tmp_path):
     register.set_image_metadata(
         conn, zarr.storage.LocalStore(str(path), read_only=True), 42)
 
-    planes = conn.getUpdateService().saveAndReturnArray.call_args.args[0]
+    saved = conn.getUpdateService().saveArray.call_args_list
+    assert len(saved) == 1
+    planes = saved[0].args[0]
     assert [p.deltaT.getValue() for p in planes] == [0, 0, 1.5, 1.5, 0, 0]
     assert {p.deltaT.getUnit() for p in planes} == {UnitsTime.SECOND}
     assert {p.pixels.id.val for p in planes} == {43}
@@ -281,11 +279,67 @@ def test_plane_delta_t_is_saved_for_every_plane(tmp_path):
 def test_metadata_without_wavelengths_or_times_does_not_load_the_image():
     store = zarr.storage.MemoryStore()
     write_image(zarr.open_group(store, mode="w", zarr_format=2), 2)
+    attrs = image_attrs()
+    attrs["multiscales"][0]["axes"][2]["unit"] = "micrometer"
+    zarr.open_group(store, mode="a", zarr_format=2).attrs.update(attrs)
     conn = MagicMock()
 
     register.set_image_metadata(conn, store, 42)
 
-    conn.getObject.assert_not_called()
+    conn.getObjects.assert_not_called()
+
+
+@pytest.mark.parametrize("unit, scale, cleared", [
+    (None, 1, True), ("micrometer", 1, False), (None, 2.5, False),
+])
+def test_unitless_default_z_size_is_left_empty(unit, scale, cleared):
+    """omero-cli-zarr stores "1 pixel"; BIOMERO leaves Z unset."""
+    store = zarr.storage.MemoryStore()
+    write_image(zarr.open_group(store, mode="w", zarr_format=2), 2)
+    attrs = image_attrs()
+    if unit:
+        attrs["multiscales"][0]["axes"][2]["unit"] = unit
+    attrs["multiscales"][0]["datasets"][0]["coordinateTransformations"] = [
+        {"type": "scale", "scale": [1, 1, scale, 1, 1]}]
+    zarr.open_group(store, mode="a", zarr_format=2).attrs.update(attrs)
+    conn = MagicMock()
+    image = MagicMock()
+    image.getId.return_value = 42
+    conn.getObjects.return_value = [image]
+
+    register.set_image_metadata(conn, store, 42)
+
+    pixels = image.getPrimaryPixels()._obj
+    if cleared:
+        pixels.setPhysicalSizeZ.assert_called_once_with(None)
+        conn.getUpdateService().saveArray.assert_called_once_with([pixels])
+    else:
+        conn.getObjects.assert_not_called()
+
+
+def test_metadata_is_loaded_and_saved_in_batches(monkeypatch):
+    monkeypatch.setattr(register, "BATCH_SIZE", 2)
+    store = zarr.storage.MemoryStore()
+    write_image(zarr.open_group(store, mode="w", zarr_format=2), 2)
+    conn = MagicMock()
+
+    def get_objects(kind, ids):
+        images = []
+        for image_id in ids:
+            image = MagicMock()
+            image.getId.return_value = image_id
+            images.append(image)
+        return images
+
+    conn.getObjects.side_effect = get_objects
+
+    register.set_registered_metadata(
+        conn, [(image_id, store, None) for image_id in range(1, 6)])
+
+    assert [c.args[1] for c in conn.getObjects.call_args_list] == [
+        [1, 2], [3, 4], [5]]
+    assert [len(c.args[0]) for c in
+            conn.getUpdateService().saveArray.call_args_list] == [2, 2, 1]
 
 
 @pytest.mark.parametrize("value, expected", [
@@ -314,8 +368,9 @@ def test_import_zarr_returns_ids_and_links_to_the_target(monkeypatch):
     monkeypatch.setattr(importer_module, "SHALLOW_ZARR_ENABLED", False)
     importer = importer_module.DataPackageImporter({}, {"UUID": "order"})
     images = [ImageI(7, False), ImageI(8, False)]
+    fields = [(7, None, None), (8, None, None)]
     monkeypatch.setattr(register, "register_zarr",
-                        MagicMock(return_value=(images, {})))
+                        MagicMock(return_value=(images, {}, fields)))
     link = MagicMock()
     monkeypatch.setattr(register, "link_to_target", link)
     conn = MagicMock()
@@ -325,3 +380,9 @@ def test_import_zarr_returns_ids_and_links_to_the_target(monkeypatch):
     assert ids == [7, 8] and is_plate is False
     assert [c.args[0].target for c in link.call_args_list] == ["5", "5"]
     assert [c.args[2] for c in link.call_args_list] == images
+    assert importer._zarr_metadata == fields
+    metadata = MagicMock()
+    monkeypatch.setattr(register, "set_registered_metadata", metadata)
+    importer.set_zarr_metadata(conn)
+    metadata.assert_called_once_with(conn, fields)
+    assert importer._zarr_metadata == []

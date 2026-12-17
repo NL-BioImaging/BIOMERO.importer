@@ -62,19 +62,22 @@ def test_registration_persists_channel_wavelengths_without_changing_store(
     before = {p.relative_to(path): p.read_bytes()
               for p in path.rglob("*") if p.is_file()}
     conn, image, logical, _, _ = channel_context()
+    conn.getObjects.return_value = [image]
+    image.getId.return_value = 42
 
     register.set_image_metadata(
         conn, zarr.storage.LocalStore(path, read_only=True), 42,
     )
 
-    conn.getObject.assert_called_once_with("Image", 42)
+    conn.getObjects.assert_called_once_with("Image", [42])
     image.getChannels.assert_called_once_with(noRE=True)
     for obj, ex, em in zip(logical, [488, 561], [520, 600]):
         assert obj.excitationWave.getValue() == pytest.approx(ex)
         assert obj.emissionWave.getValue() == pytest.approx(em)
         assert obj.excitationWave.getUnit() == UnitsLength.NANOMETER
         assert obj.emissionWave.getUnit() == UnitsLength.NANOMETER
-    conn.getUpdateService().saveAndReturnArray.assert_called_once_with(logical)
+    saved = conn.getUpdateService().saveArray.call_args_list
+    assert saved[-1].args[0] == logical
     assert {p.relative_to(path): p.read_bytes()
             for p in path.rglob("*") if p.is_file()} == before
 

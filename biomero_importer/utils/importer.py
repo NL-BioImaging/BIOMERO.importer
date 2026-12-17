@@ -676,6 +676,7 @@ class DataPackageImporter:
         self.imported = False
         self._registration_started = False
         self._registered_objects = []
+        self._zarr_metadata = []
 
     @connection
     def import_to_omero(self, conn, file_path, target_id, target_type, uuid, transfer_type="ln_s", depth=None, log_id=None, return_image_ids=False):
@@ -798,7 +799,7 @@ class DataPackageImporter:
                     uri,
                 )
 
-        objs, zattrs = register_zarr(
+        objs, zattrs, self._zarr_metadata = register_zarr(
             conn,
             uri,
             name=file_title,
@@ -851,6 +852,22 @@ class DataPackageImporter:
             self.imported = False
             self.logger.error(f'Import failed for {logical_uri}')
         return image_ids, is_plate
+
+    def set_zarr_metadata(self, conn):
+        """Save the metadata of the last Zarr registration.
+
+        Runs after ``import_zarr()`` has returned the new IDs, so a failure
+        here reports them as registered instead of losing them.
+        """
+        fields, self._zarr_metadata = self._zarr_metadata, []
+        if fields:
+            self._save_zarr_metadata(conn, fields)
+
+    @connection
+    def _save_zarr_metadata(self, conn, fields):
+        from .register import set_registered_metadata
+
+        set_registered_metadata(conn, fields)
 
     @connection
     def get_plate_ids(self, conn, file_path, screen_id):
@@ -1006,6 +1023,7 @@ class DataPackageImporter:
                             uri=str(full_path),
                             target=upload_target
                         )
+                        self.set_zarr_metadata(conn)
                     else:
                         self.logger.debug(f"Importing {local_path}")
                         if screen_id:   # screen
@@ -1109,6 +1127,7 @@ class DataPackageImporter:
                             uri=str(file_path),
                             target=upload_target
                         )
+                        self.set_zarr_metadata(conn)
                     else:
                         if screen_id:   # screen
                             log_id = f"{uuid}_{i}"
