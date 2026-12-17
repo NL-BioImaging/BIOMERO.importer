@@ -23,8 +23,13 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import stat
 import tempfile
-from typing import Any, Iterator, Mapping, Optional, Union
+from typing import (
+    Any, Callable, Iterable, Iterator, Mapping, NamedTuple, Optional, Set,
+    Tuple, Union,
+)
+from uuid import uuid4
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -54,6 +59,11 @@ DEFAULT_PROCESSED_DATA_FOLDER = ".processed"
 # ``creation_lock``). The kernel lock file is named by the shallower's
 # ``locked`` as ``.<name>.ome.zarr.biomero-lock``.
 LEGACY_CREATION_LOCK_SUFFIX = ".lock"
+# ``evict`` renames a store to ``.pruning-<hex>.<name>`` before deleting it, so
+# that nothing can adopt a store while it is being deleted. The name keeps
+# the ``.ome.zarr`` suffix so that storage walks treat it as a Zarr and do not
+# descend into its chunks.
+EVICTION_PREFIX = ".pruning-"
 
 
 def read_processed_data_folder(
@@ -172,6 +182,83 @@ class CanonicalCreationLockUnavailable(RuntimeError):
     Not the same as ``CanonicalCreationLocked``: nobody else holds the lock,
     so waiting or retrying will not help.
     """
+
+
+class CanonicalStoreDeletionFailed(RuntimeError):
+    """A store was moved out of place but could not be deleted completely.
+
+    ``before_delete`` has already run, so the source's OMERO record may be
+    gone, and part of the store may be deleted. Not the same as an
+    ``OSError`` from ``evict``, which means the store was left unchanged.
+
+    Attributes:
+        leftover (Path): The partly deleted ``.pruning-*`` folder.
+    """
+
+    def __init__(self, message: str, leftover: Path):
+        super().__init__(message)
+        self.leftover = leftover
+
+
+class CanonicalStoreMoveBackFailed(RuntimeError):
+    """A store that was moved out of place could not be moved back.
+
+    The store is complete but sits under its ``.pruning-*`` name, so it is
+    missing from its location until it is renamed back.
+
+    Attributes:
+        leftover (Path): The ``.pruning-*`` folder holding the store.
+    """
+
+    def __init__(self, message: str, leftover: Path):
+        super().__init__(message)
+        self.leftover = leftover
+
+
+class StoreSize(NamedTuple):
+    """Logical size of a store: regular files and their bytes."""
+
+    files: int
+    bytes: int
+
+
+class CanonicalEvictionResult(NamedTuple):
+    """Outcome of ``CanonicalStore.evict``.
+
+    Attributes:
+        path (Path): The canonical store.
+        size (StoreSize): Its size, measured before the eviction.
+        removed (bool): False when the store was kept because the final
+            reference check found a user.
+    """
+
+    path: Path
+    size: StoreSize
+    removed: bool
+
+
+def measure_store(path: Union[str, Path]) -> StoreSize:
+    """Count the regular files below a store and their bytes.
+
+    Symbolic links are neither followed nor counted, so a link cannot make a
+    store look larger or pull in data outside it. Sizes are logical bytes and
+    can differ from what the file system reports as allocated.
+
+    Args:
+        path (Union[str, Path]): The store directory.
+
+    Returns:
+        StoreSize: Number of files and their total size in bytes.
+    """
+    files = 0
+    total_bytes = 0
+    for directory, _, file_names in os.walk(path, followlinks=False):
+        for file_name in file_names:
+            file_status = os.lstat(os.path.join(directory, file_name))
+            if stat.S_ISREG(file_status.st_mode):
+                files += 1
+                total_bytes += file_status.st_size
+    return StoreSize(files=files, bytes=total_bytes)
 
 
 # msvcrt.locking reports a lock held by another process as EACCES (a
@@ -372,6 +459,179 @@ class CanonicalStore:
                     raise
                 self._copy_across_filesystems(staging_path, destination)
             return destination
+
+    def promoted_source(
+        self, relative_path: Union[str, Path]
+    ) -> Union[CanonicalZarrSource, CanonicalPlateSource]:
+        """Return the source of a store BIOMERO promoted; refuse any other.
+
+        A promoted store is a full copy that BIOMERO made: it sits directly in
+        a BIOMERO folder (``PROCESSED_DATA_FOLDER``), is named
+        ``<Image|Plate>-<id>.ome.zarr``, is reached without symbolic links and
+        has a committed internal marker that names this location. A Zarr
+        indexed in place (a user's or the importer's own, with a sidecar) is
+        never a promoted store.
+
+        Args:
+            relative_path (Union[str, Path]): Store path relative to the
+                storage root.
+
+        Returns:
+            Union[CanonicalZarrSource, CanonicalPlateSource]: The source in
+            the store's marker.
+
+        Raises:
+            InvalidCanonicalStore: If the store is missing or is not a store
+                BIOMERO promoted.
+            ValueError: If the path escapes the storage root.
+        """
+        relative_path = Path(relative_path)
+        destination = self.resolve(relative_path)
+        if destination != self.storage_root / relative_path:
+            raise InvalidCanonicalStore(
+                f"Canonical store is reached through a symbolic link: "
+                f"{self.storage_root / relative_path}")
+        if destination.parent.name != PROCESSED_DATA_FOLDER:
+            raise InvalidCanonicalStore(
+                f"Canonical store is not in a {PROCESSED_DATA_FOLDER} "
+                f"folder: {destination}")
+        if not destination.is_dir():
+            raise InvalidCanonicalStore(
+                f"Canonical store does not exist: {destination}")
+        marker_path = destination / CANONICAL_MARKER_NAME
+        if not marker_path.is_file():
+            raise InvalidCanonicalStore(
+                f"Canonical store has no internal marker, so BIOMERO did not "
+                f"create it: {destination}")
+        source = _read_committed_marker(marker_path).source
+        if self.destination_for(source) != destination:
+            raise InvalidCanonicalStore(
+                f"Canonical marker names another location than {destination}")
+        return source
+
+    def evict(
+        self,
+        source: CanonicalSourceLike,
+        is_referenced: Callable[[], bool],
+        before_delete: Optional[Callable[[], None]] = None,
+    ) -> CanonicalEvictionResult:
+        """Remove a promoted canonical store that nothing uses any more.
+
+        Only a store that ``promoted_source`` accepts and whose marker equals
+        ``source`` is removed; a Zarr indexed in place is refused. Under the
+        creation lock, which excludes promotion and adoption of the same
+        store, the store is renamed out of place, ``is_referenced`` is asked
+        once more, and only then is the store deleted. A process that stops
+        after the rename leaves ``.pruning-<hex>.<name>`` next to the old
+        location: the complete store if the deletion had not started,
+        otherwise part of it.
+
+        Args:
+            source (CanonicalSourceLike): The canonical source to remove.
+            is_referenced (Callable[[], bool]): Final reference check, run
+                while the store is out of place. True keeps the store.
+            before_delete (Optional[Callable[[], None]]): Runs after the
+                final check and before the deletion, for example to remove
+                the source's OMERO record. If it raises, the store is moved
+                back and the error is raised.
+
+        Returns:
+            CanonicalEvictionResult: The store, its size and whether it was
+            removed.
+
+        Raises:
+            InvalidCanonicalStore: If the store is missing, is not a
+                promoted store or its marker differs from ``source``.
+                Nothing is created or changed.
+            CanonicalCreationLocked: If another process holds the lock.
+            CanonicalCreationLockUnavailable: If no file lock can be taken;
+                nothing is removed without the lock.
+            OSError: If the store cannot be renamed (open files, missing
+                rights); it is then left unchanged.
+            CanonicalStoreMoveBackFailed: If the store cannot be moved back
+                after the final check kept it or after an error.
+            CanonicalStoreDeletionFailed: If the deletion stopped partway,
+                after ``before_delete`` ran.
+        """
+        expected = _canonical_source(source)
+        relative_path = Path(str(_source_payload(expected)["relativePath"]))
+        # Checked before the lock too: taking the lock creates the parent
+        # folders and a lock file, which must not appear for a store that is
+        # missing or that is not ours.
+        destination = self._require_promoted(relative_path, expected)
+        with self.creation_lock(expected):
+            self._require_promoted(relative_path, expected)
+            size = measure_store(destination)
+            evicting_path = destination.with_name(
+                f"{EVICTION_PREFIX}{uuid4().hex}.{destination.name}")
+            os.rename(destination, evicting_path)
+            logger.info(
+                f"Moved canonical Zarr {destination} out of place to "
+                f"{evicting_path} for removal")
+            try:
+                still_referenced = is_referenced()
+                if not still_referenced and before_delete is not None:
+                    before_delete()
+            except BaseException:
+                self._move_back(evicting_path, destination)
+                raise
+            if still_referenced:
+                logger.info(
+                    f"Keeping canonical Zarr {destination}: the final "
+                    f"reference check found a user")
+                self._move_back(evicting_path, destination)
+                return CanonicalEvictionResult(
+                    destination, size, removed=False)
+            self._delete_evicted(evicting_path, size)
+        remove_external_canonical_markers(destination)
+        logger.info(
+            f"Removed canonical Zarr {destination}: {size.files} files, "
+            f"{size.bytes} bytes")
+        return CanonicalEvictionResult(destination, size, removed=True)
+
+    def _require_promoted(
+        self,
+        relative_path: Path,
+        expected: Union[CanonicalZarrSource, CanonicalPlateSource],
+    ) -> Path:
+        """Return the store's path; refuse one not promoted or changed.
+
+        The path is checked as the source names it, before any resolving,
+        so that a store reached through a symbolic link is refused.
+        """
+        found = self.promoted_source(relative_path)
+        destination = self.storage_root / relative_path
+        if found.to_dict() != expected.to_dict():
+            raise InvalidCanonicalStore(
+                f"Canonical marker does not match the source to remove: "
+                f"{destination}")
+        return destination
+
+    @staticmethod
+    def _move_back(evicting_path: Path, destination: Path) -> None:
+        """Rename a store that is out of place back to its location."""
+        try:
+            os.rename(evicting_path, destination)
+        except OSError as exc:
+            raise CanonicalStoreMoveBackFailed(
+                f"Could not move canonical Zarr {evicting_path} back to "
+                f"{destination} ({exc}); rename it back by hand",
+                evicting_path) from exc
+        logger.info(f"Moved canonical Zarr back to {destination}")
+
+    @staticmethod
+    def _delete_evicted(evicting_path: Path, size: StoreSize) -> None:
+        """Delete a store that was moved out of place."""
+        logger.debug(
+            f"Deleting canonical Zarr {evicting_path}: {size.files} files, "
+            f"{size.bytes} bytes")
+        try:
+            shutil.rmtree(evicting_path)
+        except OSError as exc:
+            raise CanonicalStoreDeletionFailed(
+                f"Could not delete canonical Zarr {evicting_path} ({exc}); "
+                f"the partly deleted store is left there, delete it by hand",
+                evicting_path) from exc
 
     @staticmethod
     def _copy_across_filesystems(staging_path: Path, destination: Path) -> None:
@@ -777,3 +1037,66 @@ def cache_refreshed_inputs(expected, refreshed_inputs, storage_roots):
             continue
         written += 1
     return written
+
+
+ANNOTATION_PAGE_SIZE = 500
+
+Locator = Tuple[str, str]
+
+
+def annotation_links(conn: Any, object_type: str, namespace: str) -> Iterator[Any]:
+    """Yield every annotation link of one namespace, page by page.
+
+    Shared by the admin scripts that discover canonical records and result
+    references. The caller chooses the group context (``-1`` for all
+    groups).
+
+    Args:
+        conn (Any): An OMERO ``BlitzGateway``.
+        object_type (str): The annotated object type, such as "Image".
+        namespace (str): The annotation namespace.
+
+    Yields:
+        Any: Annotation link wrappers.
+    """
+    from omero.sys import ParametersI
+
+    offset = 0
+    while True:
+        page = list(conn.getAnnotationLinks(
+            object_type,
+            ns=namespace,
+            params=ParametersI().page(offset, ANNOTATION_PAGE_SIZE),
+        ))
+        yield from page
+        if len(page) < ANNOTATION_PAGE_SIZE:
+            return
+        offset += len(page)
+
+
+def managed_locators(value: Any) -> Set[Locator]:
+    """Collect every managed storage location named in a contract tree.
+
+    A location is any mapping with ``storageRoot`` and ``relativePath``, at
+    any depth, as in canonical records, shallow references, result manifests
+    and recorded workflow inputs.
+
+    Args:
+        value (Any): Decoded JSON or annotation values.
+
+    Returns:
+        Set[Locator]: ``(storageRoot, relativePath)`` pairs.
+    """
+    locators: Set[Locator] = set()
+    items: Iterable[Any] = ()
+    if isinstance(value, Mapping):
+        root = value.get("storageRoot")
+        relative_path = value.get("relativePath")
+        if root and relative_path:
+            locators.add((str(root), str(relative_path)))
+        items = value.values()
+    elif isinstance(value, (list, tuple)):
+        items = value
+    for item in items:
+        locators.update(managed_locators(item))
+    return locators

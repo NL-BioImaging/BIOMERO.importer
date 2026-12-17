@@ -969,3 +969,432 @@ def test_oserror_in_the_body_is_not_taken_for_a_lock_failure(
             raise OSError(errno.EIO, "body failed")
 
     assert not isinstance(excinfo.value, RuntimeError)
+
+
+def promote(tmp_path, source_record):
+    """Commit a small promoted store for ``source_record`` and return it."""
+    staging = tmp_path / "staging.ome.zarr"
+    make_zarr_v2(staging)
+    (staging / "0").mkdir()
+    (staging / "0" / "chunk").write_bytes(b"x" * 100)
+    return CanonicalStore(tmp_path).commit(staging, source_record)
+
+
+def never_referenced():
+    return False
+
+
+def test_measure_store_counts_files_and_bytes_without_following_links(
+        tmp_path):
+    store = tmp_path / "store"
+    (store / "0").mkdir(parents=True)
+    (store / "a").write_bytes(b"12345")
+    (store / "0" / "b").write_bytes(b"123")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "big").write_bytes(b"y" * 1000)
+    try:
+        (store / "link").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("symbolic links are not available")
+
+    size = canonical_store.measure_store(store)
+
+    assert size == canonical_store.StoreSize(files=2, bytes=8)
+
+
+def test_promoted_source_reads_the_marker_of_a_promoted_store(
+        tmp_path, source_record):
+    promote(tmp_path, source_record)
+
+    found = CanonicalStore(tmp_path).promoted_source(
+        source_record["relativePath"])
+
+    assert found.to_dict() == source_record
+
+
+def test_promoted_source_refuses_a_zarr_indexed_in_place(
+        tmp_path, source_record):
+    native = tmp_path / "project" / ".processed" / "Image-3207.ome.zarr"
+    make_zarr_v2(native)
+    write_indexed_canonical_marker(native, source_record)
+
+    with pytest.raises(InvalidCanonicalStore, match="no internal marker"):
+        CanonicalStore(tmp_path).promoted_source(
+            source_record["relativePath"])
+
+
+def test_promoted_source_refuses_a_store_outside_a_biomero_folder(
+        tmp_path, source_record):
+    source_record["relativePath"] = "project/Image-3207.ome.zarr"
+    store = tmp_path / "project" / "Image-3207.ome.zarr"
+    make_zarr_v2(store)
+    (store / CANONICAL_MARKER_NAME).write_text(json.dumps(
+        canonical_store._committed_marker(source_record)), encoding="utf-8")
+
+    with pytest.raises(InvalidCanonicalStore, match="not in a .processed"):
+        CanonicalStore(tmp_path).promoted_source(
+            source_record["relativePath"])
+
+
+def test_promoted_source_refuses_a_marker_for_another_location(
+        tmp_path, source_record):
+    promoted = promote(tmp_path, source_record)
+    moved = promoted.parent / "Image-1.ome.zarr"
+    promoted.rename(moved)
+
+    with pytest.raises(InvalidCanonicalStore, match="another location"):
+        CanonicalStore(tmp_path).promoted_source(
+            "project/.processed/Image-1.ome.zarr")
+
+
+def test_promoted_source_refuses_a_store_reached_through_a_link(
+        tmp_path, source_record):
+    """A link inside the root is refused; one leaving it is an escape."""
+    promote(tmp_path, source_record)
+    (tmp_path / "project").rename(tmp_path / "real-project")
+    outside = tmp_path.parent / f"{tmp_path.name}-outside"
+    outside.mkdir()
+    try:
+        (tmp_path / "project").symlink_to(
+            tmp_path / "real-project", target_is_directory=True)
+        (outside / "project").symlink_to(
+            tmp_path / "real-project", target_is_directory=True)
+    except OSError:
+        pytest.skip("symbolic links are not available")
+
+    with pytest.raises(InvalidCanonicalStore, match="symbolic link"):
+        CanonicalStore(tmp_path).promoted_source(
+            source_record["relativePath"])
+    with pytest.raises(ValueError, match="escapes"):
+        CanonicalStore(outside).promoted_source(
+            source_record["relativePath"])
+
+
+def test_promoted_source_refuses_path_escape(tmp_path):
+    with pytest.raises(ValueError, match="escapes"):
+        CanonicalStore(tmp_path).promoted_source("../Image-1.ome.zarr")
+
+
+def test_evict_removes_an_unreferenced_promoted_store(
+        tmp_path, source_record, caplog):
+    promoted = promote(tmp_path, source_record)
+    sidecar = external_canonical_marker_path(promoted)
+    sidecar.parent.mkdir(parents=True)
+    sidecar.write_text("{}", encoding="utf-8")
+    expected_bytes = sum(path.stat().st_size for path in promoted.rglob("*")
+                         if path.is_file())
+
+    with caplog.at_level(logging.INFO, logger=canonical_store.logger.name):
+        result = CanonicalStore(tmp_path).evict(
+            source_record, never_referenced)
+
+    assert result.removed is True
+    assert result.path == promoted
+    assert result.size == canonical_store.StoreSize(3, expected_bytes)
+    assert not promoted.exists()
+    assert not sidecar.exists()
+    assert list(promoted.parent.glob("*.ome.zarr")) == []
+    assert f"Removed canonical Zarr {promoted}: 3 files" in caplog.text
+
+
+def test_evict_runs_the_final_check_while_the_store_is_out_of_place(
+        tmp_path, source_record):
+    promoted = promote(tmp_path, source_record)
+    seen = {}
+
+    def is_referenced():
+        seen["in_place"] = promoted.exists()
+        seen["moved"] = [path.name for path in promoted.parent.iterdir()
+                         if path.name.startswith(".pruning-")]
+        return False
+
+    CanonicalStore(tmp_path).evict(source_record, is_referenced)
+
+    assert seen["in_place"] is False
+    assert len(seen["moved"]) == 1
+    assert seen["moved"][0].endswith(".Image-3207.ome.zarr")
+
+
+def test_evict_keeps_the_store_when_the_final_check_finds_a_user(
+        tmp_path, source_record):
+    promoted = promote(tmp_path, source_record)
+    before_delete = []
+
+    result = CanonicalStore(tmp_path).evict(
+        source_record, lambda: True, lambda: before_delete.append(True))
+
+    assert result.removed is False
+    assert (promoted / "0" / "chunk").read_bytes() == b"x" * 100
+    assert before_delete == []
+    assert not [path for path in promoted.parent.iterdir()
+                if path.name.startswith(".pruning-")]
+
+
+def test_evict_runs_before_delete_after_the_check_and_before_deleting(
+        tmp_path, source_record):
+    promoted = promote(tmp_path, source_record)
+    calls = []
+
+    def before_delete():
+        evicting = [path for path in promoted.parent.iterdir()
+                    if path.name.startswith(".pruning-")]
+        calls.append(len(evicting) == 1 and evicting[0].is_dir())
+
+    CanonicalStore(tmp_path).evict(
+        source_record, never_referenced, before_delete)
+
+    assert calls == [True]
+    assert not promoted.exists()
+
+
+def test_evict_moves_the_store_back_when_before_delete_fails(
+        tmp_path, source_record):
+    promoted = promote(tmp_path, source_record)
+
+    def before_delete():
+        raise RuntimeError("OMERO record could not be removed")
+
+    with pytest.raises(RuntimeError, match="could not be removed"):
+        CanonicalStore(tmp_path).evict(
+            source_record, never_referenced, before_delete)
+
+    assert (promoted / "0" / "chunk").is_file()
+    assert (promoted / CANONICAL_MARKER_NAME).is_file()
+
+
+def test_evict_moves_the_store_back_when_the_check_fails(
+        tmp_path, source_record):
+    promoted = promote(tmp_path, source_record)
+
+    def is_referenced():
+        raise ConnectionError("OMERO is unreachable")
+
+    with pytest.raises(ConnectionError):
+        CanonicalStore(tmp_path).evict(source_record, is_referenced)
+
+    assert (promoted / "0" / "chunk").is_file()
+
+
+def test_evict_refuses_a_zarr_indexed_in_place(tmp_path, source_record):
+    native = tmp_path / "project" / ".processed" / "Image-3207.ome.zarr"
+    make_zarr_v2(native)
+    write_indexed_canonical_marker(native, source_record)
+
+    with pytest.raises(InvalidCanonicalStore):
+        CanonicalStore(tmp_path).evict(source_record, never_referenced)
+
+    assert (native / ".zgroup").is_file()
+
+
+def test_evict_refuses_when_the_marker_differs_from_the_source(
+        tmp_path, source_record):
+    promoted = promote(tmp_path, source_record)
+    requested = dict(source_record, interchangeProfile="ngff-0.5-zarr-v3")
+
+    with pytest.raises(InvalidCanonicalStore, match="does not match"):
+        CanonicalStore(tmp_path).evict(requested, never_referenced)
+
+    assert promoted.is_dir()
+
+
+def test_evict_refuses_a_missing_store_without_creating_anything(
+        tmp_path, source_record):
+    with pytest.raises(InvalidCanonicalStore, match="does not exist"):
+        CanonicalStore(tmp_path).evict(source_record, never_referenced)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_evict_refuses_a_store_reached_through_a_link(
+        tmp_path, source_record):
+    promoted = promote(tmp_path, source_record)
+    (tmp_path / "project").rename(tmp_path / "real-project")
+    try:
+        (tmp_path / "project").symlink_to(
+            tmp_path / "real-project", target_is_directory=True)
+    except OSError:
+        pytest.skip("symbolic links are not available")
+
+    with pytest.raises(InvalidCanonicalStore, match="symbolic link"):
+        CanonicalStore(tmp_path).evict(source_record, never_referenced)
+
+    assert (tmp_path / "real-project" / promoted.relative_to(
+        tmp_path / "project") / "0" / "chunk").is_file()
+
+
+def test_evict_is_refused_while_another_process_holds_the_lock(
+        tmp_path, source_record):
+    promoted = promote(tmp_path, source_record)
+    holder = subprocess.Popen(
+        [sys.executable, "-c", LOCK_HOLDER_SCRIPT, str(MODULE_PATH),
+         str(tmp_path), json.dumps(source_record)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        assert holder.stdout.readline().strip() == "locked"
+        with pytest.raises(CanonicalCreationLocked):
+            CanonicalStore(tmp_path).evict(source_record, never_referenced)
+    finally:
+        holder.kill()
+        holder.wait(timeout=30)
+        holder.stdin.close()
+        holder.stdout.close()
+
+    assert promoted.is_dir()
+
+
+def test_evict_refuses_without_a_file_lock(
+        tmp_path, source_record, monkeypatch):
+    promoted = promote(tmp_path, source_record)
+
+    def fail(destination):
+        raise OSError(errno.ENOLCK, "no locks available")
+
+    monkeypatch.setattr(canonical_store, "locked", fail)
+
+    with pytest.raises(canonical_store.CanonicalCreationLockUnavailable):
+        CanonicalStore(tmp_path).evict(source_record, never_referenced)
+
+    assert (promoted / "0" / "chunk").is_file()
+
+
+def test_evict_leaves_the_store_when_it_cannot_be_renamed(
+        tmp_path, source_record, monkeypatch):
+    promoted = promote(tmp_path, source_record)
+
+    def refuse_rename(source, destination):
+        raise PermissionError(errno.EACCES, "in use")
+
+    monkeypatch.setattr(canonical_store.os, "rename", refuse_rename)
+
+    with pytest.raises(PermissionError):
+        CanonicalStore(tmp_path).evict(source_record, never_referenced)
+
+    assert (promoted / "0" / "chunk").is_file()
+
+
+def test_store_out_of_place_after_a_crash_can_be_renamed_back(
+        tmp_path, source_record, monkeypatch):
+    """A crash between the rename and the deletion loses nothing."""
+    promoted = promote(tmp_path, source_record)
+
+    def crash(path, *args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(canonical_store.shutil, "rmtree", crash)
+
+    with pytest.raises(KeyboardInterrupt):
+        CanonicalStore(tmp_path).evict(source_record, never_referenced)
+
+    leftovers = [path for path in promoted.parent.iterdir()
+                 if path.name.startswith(".pruning-")]
+    assert len(leftovers) == 1
+    leftovers[0].rename(promoted)
+    assert CanonicalStore(tmp_path).adopt(source_record) == promoted
+
+
+def test_failed_deletion_is_told_apart_and_names_the_leftover(
+        tmp_path, source_record, monkeypatch):
+    """A deletion that stops after before_delete is not "left unchanged"."""
+    promoted = promote(tmp_path, source_record)
+    calls = []
+
+    def fail(path, *args, **kwargs):
+        raise OSError(errno.EBUSY, "busy")
+
+    monkeypatch.setattr(canonical_store.shutil, "rmtree", fail)
+
+    with pytest.raises(canonical_store.CanonicalStoreDeletionFailed) as excinfo:
+        CanonicalStore(tmp_path).evict(
+            source_record, never_referenced,
+            before_delete=lambda: calls.append("record removed"))
+
+    assert not isinstance(excinfo.value, OSError)
+    assert calls == ["record removed"]
+    assert excinfo.value.leftover.parent == promoted.parent
+    assert excinfo.value.leftover.name.startswith(".pruning-")
+    assert excinfo.value.leftover.is_dir()
+
+
+def test_failed_move_back_names_the_store_out_of_place(
+        tmp_path, source_record, monkeypatch):
+    promoted = promote(tmp_path, source_record)
+    real_rename = os.rename
+
+    def refuse_move_back(source, destination):
+        if Path(source).name.startswith(".pruning-"):
+            raise PermissionError(errno.EACCES, "in use")
+        real_rename(source, destination)
+
+    monkeypatch.setattr(canonical_store.os, "rename", refuse_move_back)
+
+    with pytest.raises(canonical_store.CanonicalStoreMoveBackFailed) as excinfo:
+        CanonicalStore(tmp_path).evict(source_record, lambda: True)
+
+    assert not promoted.exists()
+    assert (excinfo.value.leftover / "0" / "chunk").is_file()
+
+
+def test_evicted_source_is_promoted_again_on_the_same_path(
+        tmp_path, source_record):
+    promoted = promote(tmp_path, source_record)
+    CanonicalStore(tmp_path).evict(source_record, never_referenced)
+
+    again = promote(tmp_path, source_record)
+
+    assert again == promoted
+    assert CanonicalStore(tmp_path).adopt(source_record) == promoted
+
+
+class FakeAnnotationConnection:
+    """Returns a fixed list of links in pages, as BlitzGateway does."""
+
+    def __init__(self, links):
+        self.links = links
+        self.requests = []
+
+    def getAnnotationLinks(self, object_type, ns, params):
+        offset = params.getOffset().val
+        limit = params.getLimit().val
+        self.requests.append((object_type, ns, offset, limit))
+        return iter(self.links[offset:offset + limit])
+
+
+def test_annotation_links_reads_every_page(monkeypatch):
+    monkeypatch.setattr(canonical_store, "ANNOTATION_PAGE_SIZE", 2)
+    conn = FakeAnnotationConnection(["a", "b", "c", "d", "e"])
+
+    links = list(canonical_store.annotation_links(conn, "Image", "ns"))
+
+    assert links == ["a", "b", "c", "d", "e"]
+    assert [request[2] for request in conn.requests] == [0, 2, 4]
+
+
+def test_annotation_links_stops_after_a_full_last_page(monkeypatch):
+    monkeypatch.setattr(canonical_store, "ANNOTATION_PAGE_SIZE", 2)
+    conn = FakeAnnotationConnection(["a", "b"])
+
+    assert list(canonical_store.annotation_links(conn, "Plate", "ns")) == [
+        "a", "b"]
+    assert [request[2] for request in conn.requests] == [0, 2]
+
+
+def test_managed_locators_finds_locations_at_any_depth():
+    manifest = {
+        "storageRoot": "group-1",
+        "relativePath": "results/Image-1.ome.zarr",
+        "images": [
+            {"source": {"storageRoot": "group-1",
+                        "relativePath": "a/.processed/Image-2.ome.zarr"}},
+            {"labels": ({"storageRoot": "group-2", "relativePath": "b"},)},
+        ],
+        "incomplete": {"storageRoot": "group-3"},
+        "empty": {"storageRoot": "", "relativePath": "c"},
+    }
+
+    assert canonical_store.managed_locators(manifest) == {
+        ("group-1", "results/Image-1.ome.zarr"),
+        ("group-1", "a/.processed/Image-2.ome.zarr"),
+        ("group-2", "b"),
+    }
