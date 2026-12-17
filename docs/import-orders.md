@@ -50,12 +50,14 @@ nanometres for storage. Camel-case and OME-style names such as
 Missing wavelengths leave existing metadata intact. Invalid values are skipped
 with a warning. Copying this metadata does not read or change pixel data.
 
-### Plane times and Z size
+### Plane times and pixel sizes
 
 - `deltaT`: values in `multiscales[0].metadata.deltaT`, one per time point in
   seconds, are stored as the `deltaT` of every plane at that time point.
   Missing time points get 0.
-- Physical size Z stays empty when the Zarr gives Z a scale of 1 without a
+- Physical sizes X, Y and Z come from the scale of the first resolution
+  level and the units of the axes; a size without a unit is stored in pixels.
+  Physical size Z stays empty when the Zarr gives Z a scale of 1 without a
   unit, because that is a default rather than a measured spacing.
 
 ## Example scripts

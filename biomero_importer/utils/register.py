@@ -446,11 +446,21 @@ def _chunks(values: list):
         yield values[start:start + BATCH_SIZE]
 
 
-def _unitless_unit_z(attrs: dict) -> bool:
-    """Whether the Zarr gives Z a scale of 1 without a unit.
+def pixel_sizes(attrs: dict) -> dict:
+    """Return the physical sizes to store, from the Zarr scale.
 
-    omero-cli-zarr stores that as "1 pixel"; BIOMERO leaves Z empty, as a
-    default scale says nothing about the Z spacing.
+    The values omero-cli-zarr parses (upstream ``parse_image_metadata`` and
+    ``create_length``), read from the attributes without opening the array,
+    except that Z is left empty for a scale of 1 without a unit: upstream
+    stores that as "1 pixel", but a default scale says nothing about the Z
+    spacing.
+
+    Args:
+        attrs (dict): Attributes of the image group.
+
+    Returns:
+        dict: ``LengthI``, or None for an empty Z, per axis ``x``, ``y``
+        and ``z`` the scale gives.
     """
     multiscale = (attrs.get("multiscales") or [{}])[0]
     axes = multiscale.get("axes") or []
@@ -458,10 +468,42 @@ def _unitless_unit_z(attrs: dict) -> bool:
     for transform in datasets[0].get("coordinateTransformations", []):
         if transform.get("type") != "scale":
             continue
+        sizes = {}
         for axis, value in zip(axes, transform.get("scale", [])):
-            if isinstance(axis, dict) and axis.get("name") == "z":
-                return value == 1 and not axis.get("unit")
-    return False
+            if not isinstance(axis, dict) or axis.get("name") not in ("x", "y", "z"):
+                continue
+            unit = axis.get("unit", "")
+            sizes[axis["name"]] = (
+                None if axis["name"] == "z" and value == 1 and not unit
+                else zarr_import.create_length((value, unit)))
+        return sizes
+    return {}
+
+
+def _same_length(stored, wanted) -> bool:
+    if stored is None or wanted is None:
+        return stored is wanted
+    return (stored.getValue() == wanted.getValue()
+            and stored.getUnit() == wanted.getUnit())
+
+
+def set_pixel_sizes(pixels, sizes: dict) -> bool:
+    """Set the physical sizes that differ from the ones on ``pixels``.
+
+    Args:
+        pixels (omero.model.PixelsI): Loaded Pixels.
+        sizes (dict): From :func:`pixel_sizes`.
+
+    Returns:
+        bool: Whether a size changed.
+    """
+    changed = False
+    for axis, size in sizes.items():
+        name = "PhysicalSize" + axis.upper()
+        if not _same_length(getattr(pixels, "get" + name)(), size):
+            getattr(pixels, "set" + name)(size)
+            changed = True
+    return changed
 
 
 def image_metadata(attrs: dict, plane_times: bool = True) -> tuple:
@@ -474,7 +516,8 @@ def image_metadata(attrs: dict, plane_times: bool = True) -> tuple:
 
     Returns:
         tuple: Wavelengths per channel (see :func:`channel_wavelengths`),
-        ``deltaT`` per time point, and whether to clear physical size Z.
+        ``deltaT`` per time point, and the pixel sizes (see
+        :func:`pixel_sizes`).
     """
     omero_info = attrs.get("omero")
     wavelengths = (
@@ -482,34 +525,49 @@ def image_metadata(attrs: dict, plane_times: bool = True) -> tuple:
     )
     multiscales = attrs.get("multiscales") or [{}]
     delta_ts = multiscales[0].get("metadata", {}).get("deltaT", [])
-    return wavelengths, delta_ts if plane_times else [], _unitless_unit_z(attrs)
+    return wavelengths, delta_ts if plane_times else [], pixel_sizes(attrs)
 
 
 def set_registered_metadata(conn, fields: list) -> None:
     """Save the metadata omero-cli-zarr does not set on new Images.
 
-    Sets channel excitation and emission wavelengths, PlaneInfo ``deltaT``
-    and an empty physical size Z where the Zarr gives no unit. Images, with
-    their Pixels and Channels, are loaded and saved in batches of
-    :data:`BATCH_SIZE`.
+    Sets the physical sizes (omero-cli-zarr 0.9.0 loses them for a Zarr
+    without ``omero`` rendering metadata, and stores a unitless Z of 1 as
+    "1 pixel"), channel excitation and emission wavelengths and PlaneInfo
+    ``deltaT``. Pixels, and Images with their Pixels and Channels, are
+    loaded and saved in batches of :data:`BATCH_SIZE`.
 
     Args:
         conn: Connection to OMERO.
         fields (list): ``(image_id, store, image_path, plane_times)`` per
             Image, as :func:`register_zarr` returns them.
     """
-    wanted = {}
+    wanted, sizes = {}, {}
     for image_id, store, image_path, plane_times in fields:
-        wavelengths, delta_ts, clear_z = image_metadata(
+        wavelengths, delta_ts, image_sizes = image_metadata(
             load_attrs(store, image_path), plane_times)
-        if any(wavelengths) or delta_ts or clear_z:
-            wanted[image_id] = (wavelengths, delta_ts, clear_z)
-    logger.info(f"Setting Zarr metadata on {len(wanted)} of {len(fields)} "
-                f"registered Images")
-    if not wanted:
-        return
+        if image_sizes:
+            sizes[image_id] = image_sizes
+        if any(wavelengths) or delta_ts:
+            wanted[image_id] = (wavelengths, delta_ts)
+    logger.info(f"Setting Zarr metadata on {len(fields)} registered Images: "
+                f"pixel sizes on {len(sizes)}, channels or planes on "
+                f"{len(wanted)}")
     update_service = conn.getUpdateService()
-    clear_z_pixels, details = [], []
+    resized = 0
+    for ids in _chunks(list(sizes)):
+        # Plain Pixels, so the save cannot touch the Channels saved below.
+        pixels = conn.getQueryService().findAllByQuery(
+            "select p from Pixels p where p.image.id in (:ids)",
+            ParametersI().addIds(ids))
+        changed = [
+            entry for entry in pixels
+            if set_pixel_sizes(entry, sizes[entry.getImage().getId().getValue()])
+        ]
+        if changed:
+            update_service.saveArray(changed)
+            resized += len(changed)
+    details = []
     for ids in _chunks(list(wanted)):
         images = list(conn.getObjects(
             "Image", ids, opts={"load_channels": True}))
@@ -518,26 +576,16 @@ def set_registered_metadata(conn, fields: list) -> None:
             logger.warning(f"Images {sorted(missing)} not found; their Zarr "
                            f"metadata is not set")
         for image in images:
-            wavelengths, delta_ts, clear_z = wanted[image.getId()]
+            wavelengths, delta_ts = wanted[image.getId()]
             pixels = image._obj.getPrimaryPixels()
             if any(wavelengths):
                 details.extend(logical_channels(pixels, wavelengths))
             if delta_ts:
                 details.extend(plane_infos(pixels, delta_ts))
-            if clear_z:
-                clear_z_pixels.append(pixels.getId().getValue())
-    for ids in _chunks(clear_z_pixels):
-        # Plain Pixels, so the save cannot touch the Channels saved below.
-        pixels = conn.getQueryService().findAllByQuery(
-            "select p from Pixels p where p.id in (:ids)",
-            ParametersI().addIds(ids))
-        for entry in pixels:
-            entry.setPhysicalSizeZ(None)
-        update_service.saveArray(pixels)
     for objects in _chunks(details):
         update_service.saveArray(objects)
-    logger.info(f"Saved Zarr metadata: {len(details)} LogicalChannels and "
-                f"PlaneInfos, {len(clear_z_pixels)} cleared Z sizes")
+    logger.info(f"Saved Zarr metadata: {resized} Pixels with corrected "
+                f"sizes, {len(details)} LogicalChannels and PlaneInfos")
 
 
 def plane_infos(pixels, delta_ts: list) -> list:

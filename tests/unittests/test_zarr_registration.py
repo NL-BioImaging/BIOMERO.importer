@@ -76,6 +76,7 @@ def test_upstream_functions_keep_the_signatures_we_call():
             "conn", "store", "image_attrs", "object_name", "families",
             "models", "kwargs", "image_path"],
         zarr_import.parse_image_metadata: ["store", "img_attrs", "image_path"],
+        zarr_import.create_length: ["value_unit"],
     }
     for function, names in expected.items():
         assert list(inspect.signature(function).parameters) == names
@@ -259,7 +260,8 @@ def loaded_image(image_id, size_t=1, size_c=1, size_z=1):
     return image
 
 
-def memory_image(z_unit="micrometer", z_scale=1, delta_t=None):
+def memory_image(z_unit="micrometer", z_scale=1, delta_t=None,
+                 xy_unit=None, xy_scale=1):
     store = zarr.storage.MemoryStore()
     group = zarr.open_group(store, mode="w", zarr_format=2)
     group.create_array("0", data=np.zeros((1, 1, 1, 2, 2), dtype=np.uint8))
@@ -267,8 +269,10 @@ def memory_image(z_unit="micrometer", z_scale=1, delta_t=None):
     multiscale = attrs["multiscales"][0]
     if z_unit:
         multiscale["axes"][2]["unit"] = z_unit
+    if xy_unit:
+        multiscale["axes"][3]["unit"] = multiscale["axes"][4]["unit"] = xy_unit
     multiscale["datasets"][0]["coordinateTransformations"] = [
-        {"type": "scale", "scale": [1, 1, z_scale, 1, 1]}]
+        {"type": "scale", "scale": [1, 1, z_scale, xy_scale, xy_scale]}]
     if delta_t is not None:
         multiscale["metadata"] = {"deltaT": delta_t}
     group.attrs.update(attrs)
@@ -297,6 +301,78 @@ def test_plane_times_are_skipped_for_images_with_ome_xml_planes():
     conn.getObjects.assert_not_called()
 
 
+def scaled_attrs(scale, units):
+    attrs = image_attrs()
+    multiscale = attrs["multiscales"][0]
+    for axis in multiscale["axes"]:
+        if axis["name"] in units:
+            axis["unit"] = units[axis["name"]]
+    multiscale["datasets"][0]["coordinateTransformations"][0]["scale"] = scale
+    return attrs
+
+
+def test_pixel_sizes_match_what_upstream_parses():
+    attrs = scaled_attrs([1, 1, 2, 0.5, 0.25],
+                         {"x": "micrometer", "y": "micrometer"})
+    store = zarr.storage.MemoryStore()
+    group = zarr.open_group(store, mode="w", zarr_format=2)
+    group.create_array("0", data=np.zeros((1, 1, 1, 2, 2), dtype=np.uint8))
+    group.attrs.update(attrs)
+    _, _, parsed = zarr_import.parse_image_metadata(store, attrs)
+
+    sizes = register.pixel_sizes(attrs)
+
+    assert set(sizes) == set(parsed) == {"x", "y", "z"}
+    # Upstream's values, except an empty Z for a unitless scale of 1.
+    for axis, value_unit in parsed.items():
+        expected = zarr_import.create_length(value_unit)
+        assert (sizes[axis].getValue(), sizes[axis].getUnit()) == (
+            expected.getValue(), expected.getUnit())
+    assert sizes["z"].getUnit() == UnitsLength.PIXEL
+
+
+def stored_pixels(image_id, x=None, z=None):
+    pixels = PixelsI(image_id + 100, True)
+    pixels.setImage(ImageI(image_id, False))
+    if x is not None:
+        pixels.setPhysicalSizeX(LengthI(x, UnitsLength.MICROMETER))
+        pixels.setPhysicalSizeY(LengthI(x, UnitsLength.MICROMETER))
+    if z is not None:
+        pixels.setPhysicalSizeZ(LengthI(*z))
+    return pixels
+
+
+def test_pixel_sizes_lost_by_upstream_are_saved():
+    """omero-cli-zarr 0.9.0 drops them without omero rendering metadata."""
+    conn = MagicMock()
+    stored = stored_pixels(42, z=(1, UnitsLength.MICROMETER))
+    conn.getQueryService().findAllByQuery.return_value = [stored]
+
+    register.set_registered_metadata(
+        conn, [(42, memory_image(xy_unit="micrometer", xy_scale=0.65),
+                None, True)])
+
+    query = conn.getQueryService().findAllByQuery.call_args.args
+    assert [v.val for v in query[1].map["ids"].val] == [42]
+    conn.getUpdateService().saveArray.assert_called_once_with([stored])
+    x = stored.getPhysicalSizeX()
+    assert (x.getValue(), x.getUnit()) == (0.65, UnitsLength.MICROMETER)
+    assert stored.getPhysicalSizeY().getValue() == 0.65
+    conn.getObjects.assert_not_called()
+
+
+def test_pixel_sizes_already_stored_are_not_saved_again():
+    conn = MagicMock()
+    conn.getQueryService().findAllByQuery.return_value = [
+        stored_pixels(42, x=0.65, z=(1, UnitsLength.MICROMETER))]
+
+    register.set_registered_metadata(
+        conn, [(42, memory_image(xy_unit="micrometer", xy_scale=0.65),
+                None, True)])
+
+    conn.getUpdateService().saveArray.assert_not_called()
+
+
 def test_metadata_without_wavelengths_or_times_does_not_load_the_image():
     conn = MagicMock()
 
@@ -305,28 +381,27 @@ def test_metadata_without_wavelengths_or_times_does_not_load_the_image():
     conn.getObjects.assert_not_called()
 
 
-@pytest.mark.parametrize("unit, scale, cleared", [
-    (None, 1, True), ("micrometer", 1, False), (None, 2.5, False),
+@pytest.mark.parametrize("unit, scale, expected", [
+    (None, 1, None),
+    ("micrometer", 1, (1, UnitsLength.MICROMETER)),
+    (None, 2.5, (2.5, UnitsLength.PIXEL)),
 ])
-def test_unitless_default_z_size_is_left_empty(unit, scale, cleared):
-    """omero-cli-zarr stores "1 pixel"; BIOMERO leaves Z unset."""
+def test_unitless_default_z_size_is_left_empty(unit, scale, expected):
+    """omero-cli-zarr stores "1 pixel"; BIOMERO leaves Z unset, as main did."""
     conn = MagicMock()
-    conn.getObjects.return_value = [loaded_image(42)]
-    plain = PixelsI(142, True)
-    plain.setPhysicalSizeZ(LengthI(1, UnitsLength.PIXEL))
-    conn.getQueryService().findAllByQuery.return_value = [plain]
+    stored = stored_pixels(42, x=0.65, z=(1, UnitsLength.PIXEL))
+    conn.getQueryService().findAllByQuery.return_value = [stored]
 
-    register.set_registered_metadata(
-        conn, [(42, memory_image(z_unit=unit, z_scale=scale), None, True)])
+    register.set_registered_metadata(conn, [(42, memory_image(
+        z_unit=unit, z_scale=scale, xy_unit="micrometer", xy_scale=0.65),
+        None, True)])
 
-    if cleared:
-        query = conn.getQueryService().findAllByQuery.call_args.args
-        assert list(query[1].map["ids"].val) and \
-            [v.val for v in query[1].map["ids"].val] == [142]
-        assert plain.getPhysicalSizeZ() is None
-        conn.getUpdateService().saveArray.assert_called_once_with([plain])
+    z = stored.getPhysicalSizeZ()
+    assert (z if z is None else (z.getValue(), z.getUnit())) == expected
+    if expected == (1, UnitsLength.PIXEL):
+        conn.getUpdateService().saveArray.assert_not_called()
     else:
-        conn.getObjects.assert_not_called()
+        conn.getUpdateService().saveArray.assert_called_once_with([stored])
 
 
 def test_metadata_is_loaded_and_saved_in_batches(monkeypatch, caplog):
