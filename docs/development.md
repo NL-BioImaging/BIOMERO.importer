@@ -160,6 +160,11 @@ minor release in the `zarr-import` extra (`pyproject.toml`). To raise the cap:
 3. Register an image, a bioformats2raw store with and without
    `OME/METADATA.ome.xml`, a Plate and a label Plate on a test stack, and check
    that they open in OMERO and in BIOMERO.ZarrViewer.
+4. Check whether upstream still loses the pixel sizes of an image without
+   `omero` rendering metadata: `create_image` keeps `image._obj` and then sets
+   the sizes on the copy `getPrimaryPixels()` loads, which is not saved.
+   `register.save_pixel_sizes` saves them again; once upstream saves them, it
+   only finds equal values and saves nothing.
 
 ## Documentation
 

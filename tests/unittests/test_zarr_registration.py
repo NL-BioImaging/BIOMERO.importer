@@ -7,8 +7,8 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 import zarr
-from omero.model import ImageI, PlateI
-from omero.model.enums import UnitsTime
+from omero.model import ImageI, LengthI, PixelsI, PlateI
+from omero.model.enums import UnitsLength, UnitsTime
 from omero.rtypes import rlong
 from omero_zarr import zarr_import
 
@@ -76,6 +76,7 @@ def test_upstream_functions_keep_the_signatures_we_call():
             "conn", "store", "image_attrs", "object_name", "families",
             "models", "kwargs", "image_path"],
         zarr_import.parse_image_metadata: ["store", "img_attrs", "image_path"],
+        zarr_import.create_length: ["value_unit"],
     }
     for function, names in expected.items():
         assert list(inspect.signature(function).parameters) == names
@@ -278,6 +279,66 @@ def test_plane_delta_t_is_saved_for_every_plane(tmp_path):
     assert [p.deltaT.getValue() for p in planes] == [0, 0, 1.5, 1.5, 0, 0]
     assert {p.deltaT.getUnit() for p in planes} == {UnitsTime.SECOND}
     assert {p.pixels.id.val for p in planes} == {43}
+
+
+def scaled_attrs(scale, units):
+    attrs = image_attrs()
+    multiscale = attrs["multiscales"][0]
+    for axis in multiscale["axes"]:
+        if axis["name"] in units:
+            axis["unit"] = units[axis["name"]]
+    multiscale["datasets"][0]["coordinateTransformations"][0]["scale"] = scale
+    return attrs
+
+
+def test_pixel_sizes_match_what_upstream_parses():
+    attrs = scaled_attrs([1, 1, 2, 0.5, 0.25],
+                         {"x": "micrometer", "y": "micrometer"})
+    store = zarr.storage.MemoryStore()
+    group = zarr.open_group(store, mode="w", zarr_format=2)
+    group.create_array("0", data=np.zeros((1, 1, 1, 2, 2), dtype=np.uint8))
+    group.attrs.update(attrs)
+    _, _, parsed = zarr_import.parse_image_metadata(store, attrs)
+
+    sizes = register.pixel_sizes(attrs)
+
+    assert set(sizes) == set(parsed) == {"x", "y", "z"}
+    for axis, value_unit in parsed.items():
+        expected = zarr_import.create_length(value_unit)
+        assert (sizes[axis].getValue(), sizes[axis].getUnit()) == (
+            expected.getValue(), expected.getUnit())
+    assert sizes["z"].getUnit() == UnitsLength.PIXEL
+
+
+def test_pixel_sizes_lost_by_upstream_are_saved():
+    """omero-cli-zarr 0.9.0 drops them without omero rendering metadata."""
+    conn = MagicMock()
+    stored = PixelsI()
+    conn.getQueryService().findByQuery.return_value = stored
+    sizes = register.pixel_sizes(scaled_attrs(
+        [1, 1, 1, 0.65, 0.65], {"x": "micrometer", "y": "micrometer"}))
+
+    assert register.save_pixel_sizes(conn, 42, sizes)
+
+    conn.getUpdateService().saveObject.assert_called_once_with(stored)
+    x = stored.getPhysicalSizeX()
+    assert (x.getValue(), x.getUnit()) == (0.65, UnitsLength.MICROMETER)
+    assert stored.getPhysicalSizeY().getValue() == 0.65
+
+
+def test_pixel_sizes_already_stored_are_not_saved_again():
+    conn = MagicMock()
+    stored = PixelsI()
+    stored.setPhysicalSizeX(LengthI(0.65, UnitsLength.MICROMETER))
+    stored.setPhysicalSizeY(LengthI(0.65, UnitsLength.MICROMETER))
+    conn.getQueryService().findByQuery.return_value = stored
+
+    assert not register.save_pixel_sizes(conn, 42, register.pixel_sizes(
+        scaled_attrs([1, 1, 1, 0.65, 0.65],
+                     {"x": "micrometer", "y": "micrometer"}))
+        | {"z": None})
+
+    conn.getUpdateService().saveObject.assert_not_called()
 
 
 def test_metadata_without_wavelengths_or_times_does_not_load_the_image():

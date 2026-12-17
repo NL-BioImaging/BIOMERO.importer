@@ -442,7 +442,7 @@ def label_rendering_metadata(store, image_attrs, image_path=None,
 def set_image_metadata(conn, store: zarr.storage.StoreLike, image_id: int,
                        image_path: Optional[str] = None,
                        plane_times: bool = True) -> None:
-    """Save the channel wavelengths and plane times omero-cli-zarr omits.
+    """Save the pixel sizes, wavelengths and plane times omero-cli-zarr omits.
 
     Args:
         conn: Connection to OMERO.
@@ -453,6 +453,7 @@ def set_image_metadata(conn, store: zarr.storage.StoreLike, image_id: int,
             PlaneInfo from OME-XML.
     """
     attrs = load_attrs(store, image_path)
+    save_pixel_sizes(conn, image_id, pixel_sizes(attrs))
     omero_info = attrs.get("omero")
     wavelengths = (
         channel_wavelengths(omero_info) if isinstance(omero_info, dict) else []
@@ -468,6 +469,70 @@ def set_image_metadata(conn, store: zarr.storage.StoreLike, image_id: int,
         save_channel_wavelengths(conn, image, wavelengths)
     if delta_ts:
         set_plane_delta_t(conn, image, delta_ts)
+
+
+def pixel_sizes(attrs: dict) -> dict:
+    """Return the physical sizes omero-cli-zarr sets from the Zarr scale.
+
+    The same values as upstream's ``parse_image_metadata`` and
+    ``set_pixel_size``, read from the attributes without opening the array.
+
+    Args:
+        attrs (dict): Attributes of the image group.
+
+    Returns:
+        dict: ``LengthI`` per axis, for the axes ``x``, ``y`` and ``z`` the
+        scale gives.
+    """
+    multiscale = (attrs.get("multiscales") or [{}])[0]
+    axes = multiscale.get("axes") or []
+    datasets = multiscale.get("datasets") or [{}]
+    for transform in datasets[0].get("coordinateTransformations", []):
+        if transform.get("type") == "scale":
+            return {
+                axis["name"]: zarr_import.create_length(
+                    (value, axis.get("unit", "")))
+                for axis, value in zip(axes, transform.get("scale", []))
+                if isinstance(axis, dict) and axis.get("name") in ("x", "y", "z")
+            }
+    return {}
+
+
+def _same_length(stored, wanted) -> bool:
+    if stored is None or wanted is None:
+        return stored is wanted
+    return (stored.getValue() == wanted.getValue()
+            and stored.getUnit() == wanted.getUnit())
+
+
+def save_pixel_sizes(conn, image_id: int, sizes: dict) -> bool:
+    """Save physical sizes that differ from the stored ones.
+
+    omero-cli-zarr 0.9.0 sets the sizes on an Image object it then does not
+    save when the Zarr has no ``omero`` rendering metadata, so they are lost.
+
+    Args:
+        conn: Connection to OMERO.
+        image_id (int): ID of the Image.
+        sizes (dict): ``LengthI`` or None per axis ``x``, ``y`` and ``z``.
+
+    Returns:
+        bool: Whether the Pixels were saved.
+    """
+    if not sizes:
+        return False
+    pixels = conn.getQueryService().findByQuery(
+        "select p from Pixels p where p.image.id = :id",
+        ParametersI().addId(image_id))
+    changed = False
+    for axis, size in sizes.items():
+        name = "PhysicalSize" + axis.upper()
+        if not _same_length(getattr(pixels, "get" + name)(), size):
+            getattr(pixels, "set" + name)(size)
+            changed = True
+    if changed:
+        conn.getUpdateService().saveObject(pixels)
+    return changed
 
 
 def set_plane_delta_t(conn, image, delta_ts: list) -> None:
