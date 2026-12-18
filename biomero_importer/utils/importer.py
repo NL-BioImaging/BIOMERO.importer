@@ -44,6 +44,7 @@ from .shallow_settings import (
     DEFAULT_SHALLOW_ZARR,
     ENV_SHALLOW_ZARR,
     env_flag_enabled,
+    parse_flag,
 )
 
 # Import the ImportControl from the OMERO plugins (if needed)
@@ -140,36 +141,23 @@ def omero_connection_keepalive(
 
 
 ENV_USE_REGISTER_ZARR = "USE_REGISTER_ZARR"
-_TRUE_VALUES = ("true", "1", "yes", "on")
-_FALSE_VALUES = ("false", "0", "no", "off", "")
 
 
 def use_register_zarr(config: dict) -> bool:
     """Whether Zarr stores are registered in place rather than imported.
 
     Args:
-        config (dict): Importer settings; ``use_register_zarr`` is read when
-            the ``USE_REGISTER_ZARR`` environment variable is unset.
+        config (dict): Importer settings; ``use_register_zarr`` is the
+            default when the ``USE_REGISTER_ZARR`` environment variable is
+            unset.
 
     Returns:
-        bool: The setting. Both sources accept true/false, 1/0, yes/no and
-        on/off in any case; an invalid value logs a warning and keeps the
-        default, on.
+        bool: The setting, parsed like every BIOMERO flag
+        (:func:`parse_flag`); the default is on.
     """
-    value = os.getenv(
-        ENV_USE_REGISTER_ZARR, config.get("use_register_zarr", True))
-    if isinstance(value, bool):
-        return value
-    text = str(value).strip().lower()
-    if text in _TRUE_VALUES:
-        return True
-    if text in _FALSE_VALUES:
-        return False
-    logging.getLogger(__name__).warning(
-        f"Ignoring invalid {ENV_USE_REGISTER_ZARR} value {value!r}; "
-        f"Zarr registration stays on"
-    )
-    return True
+    default = parse_flag(
+        config.get("use_register_zarr"), True, "use_register_zarr")
+    return env_flag_enabled(ENV_USE_REGISTER_ZARR, default)
 
 
 def _zarr_import_title(uri):

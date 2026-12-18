@@ -354,7 +354,7 @@ def test_metadata_without_wavelengths_or_times_does_not_load_the_image():
 @pytest.mark.parametrize("value, expected", [
     (None, True), ("true", True), ("TRUE", True), ("1", True), ("yes", True),
     ("false", False), ("False", False), ("0", False), ("no", False),
-    ("off", False), ("", False), ("unknown", True),
+    ("off", False), ("", True), ("unknown", True),
 ])
 def test_use_register_zarr_reads_boolean_values(monkeypatch, value, expected):
     if value is None:
@@ -369,6 +369,12 @@ def test_use_register_zarr_setting_can_turn_it_off(monkeypatch, setting):
     monkeypatch.delenv("USE_REGISTER_ZARR", raising=False)
     assert importer_module.use_register_zarr(
         {"use_register_zarr": setting}) is False
+
+
+def test_use_register_zarr_environment_overrides_the_setting(monkeypatch):
+    monkeypatch.setenv("USE_REGISTER_ZARR", "on")
+    assert importer_module.use_register_zarr(
+        {"use_register_zarr": False}) is True
 
 
 def test_import_zarr_returns_ids_and_links_to_the_target(monkeypatch):
