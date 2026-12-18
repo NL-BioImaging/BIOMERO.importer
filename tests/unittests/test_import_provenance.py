@@ -624,3 +624,62 @@ def test_unexpected_error_description_has_no_server_stack_trace(importer, monkey
 
     description = logged.call_args.args[0]['Description']
     assert description == 'Exception during import_data_package: RuntimeError: boom'
+
+
+def test_second_file_does_not_reuse_errs_reason_of_first(
+    importer, connections, monkeypatch, tmp_path,
+):
+    original, _, _, _ = connections
+    write_errs(tmp_path, monkeypatch, 'cli.original-order_0.errs', ERRS_INVALID_TIFF)
+    cli = MagicMock()
+    cli.rv = 1
+    monkeypatch.setattr(module, 'CLI', lambda: cli)
+    importer.get_plate_ids = MagicMock(return_value=None)
+    importer.use_register_zarr = True
+    importer.import_zarr = MagicMock(side_effect=RuntimeError('second broke'))
+
+    importer.upload_files(original, ['/data/in/a.tif', '/data/in/b.zarr'], screen_id=42)
+
+    first, second = importer.data_package['Description'].splitlines()
+    assert 'FormatException' in first
+    assert second.endswith('RuntimeError: second broke')
+
+
+def test_post_registration_failure_ignores_errs_of_successful_import(
+    importer, connections, monkeypatch, tmp_path,
+):
+    original, _, _, _ = connections
+    write_errs(tmp_path, monkeypatch, 'cli.original-order_0.errs', ERRS_INVALID_TIFF)
+
+    def registered(**_):
+        importer._errs_file = 'logs/cli.original-order_0.errs'
+        importer.imported = True
+        return [31]
+
+    importer.import_dataset = MagicMock(side_effect=registered)
+    importer.get_image_paths = MagicMock(side_effect=ConnectionError('lost'))
+    local_file = tmp_path / 'converted.tif'
+    local_file.touch()
+
+    importer.upload_files(
+        original, ['/data/in/a.tif'], dataset_id=42, local_paths=[str(local_file)])
+
+    description = importer.data_package['Description']
+    assert description.endswith('Error: ConnectionError: lost')
+    assert 'FormatException' not in description
+
+
+def test_polling_error_description_has_no_stack_trace(monkeypatch):
+    poller = object.__new__(main.DatabasePoller)
+    poller.logger = MagicMock()
+    poller.config = {}
+    monkeypatch.setattr(main.UploadOrderManager, 'from_order_record', MagicMock(
+        side_effect=RuntimeError('bad order\n  stack line')))
+    logged = MagicMock()
+    monkeypatch.setattr(main, 'log_ingestion_step', logged)
+
+    with pytest.raises(RuntimeError):
+        poller.process_order({'UUID': 'order-1'})
+
+    assert logged.call_args.args[0]['Description'] == (
+        'Error processing order order-1: RuntimeError: bad order')
