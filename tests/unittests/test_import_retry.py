@@ -536,3 +536,102 @@ class TestImportToOmeroLogId:
         errs_idx = invoke_args.index('--errs')
         assert invoke_args[file_idx + 1] == "logs/cli.xyz-789.logs"
         assert invoke_args[errs_idx + 1] == "logs/cli.xyz-789.errs"
+
+
+# ---------------------------------------------------------------------------
+# Failure reasons recorded in the order's description
+# ---------------------------------------------------------------------------
+
+FILE_EXCEPTION_ERRS = (
+    "2026-12-01 10:00:00,000 [main] ERROR ome.formats.importer.cli.ErrorHandler - "
+    "FILE_EXCEPTION: /data/in/scan.tif\n"
+    "loci.formats.FormatException: Invalid TIFF file: /data/in/scan.tif\n"
+    "    at loci.formats.in.TiffReader.initFile(TiffReader.java:100)\n"
+)
+RESOURCE_ERRS = (
+    "2026-12-01 10:00:00,000 [2-thread-1] ERROR ome.formats.importer.ImportLibrary - "
+    "Error on import: Directory exists but is not registered\n"
+    "omero.ResourceError: null\n"
+    "    at ome.services.Foo.bar(Foo.java:1)\n"
+)
+
+
+class TestImportErrorReason:
+    """Tests for import_error_reason, which reads the cause from a .errs file."""
+
+    @pytest.mark.parametrize("content, expected", [
+        (FILE_EXCEPTION_ERRS, "FILE_EXCEPTION: /data/in/scan.tif; "
+                              "FormatException: Invalid TIFF file: /data/in/scan.tif"),
+        (RESOURCE_ERRS, "Error on import: Directory exists but is not registered; ResourceError"),
+        ("2026-12-01 10:00:00,000 [main] ERROR some.Logger - Something broke\n"
+         "    at some.Class.method(Class.java:1)\n", "Something broke"),
+        ("2026-12-01 10:00:00,000 [main] WARN some.Logger - only a warning\n", None),
+        ("", None),
+    ])
+    def test_reason_without_stack_lines(self, tmp_path, content, expected):
+        from biomero_importer.utils.importer import import_error_reason
+
+        errs_file = tmp_path / "cli.test.errs"
+        errs_file.write_text(content)
+
+        assert import_error_reason(str(errs_file)) == expected
+
+    def test_missing_file_returns_none(self, tmp_path):
+        from biomero_importer.utils.importer import import_error_reason
+
+        assert import_error_reason(str(tmp_path / "missing.errs")) is None
+
+
+class TestExceptionReason:
+    """Tests for exception_reason."""
+
+    @pytest.mark.parametrize("exc, expected", [
+        (ValueError("bad value"), "ValueError: bad value"),
+        (RuntimeError(), "RuntimeError"),
+        (OSError("first\n  at stack\nsecond"), "OSError: first"),
+    ])
+    def test_class_name_and_first_line(self, exc, expected):
+        from biomero_importer.utils.importer import exception_reason
+
+        assert exception_reason(exc) == expected
+
+    def test_server_error_uses_message_not_stack_trace(self):
+        from biomero_importer.utils.importer import exception_reason
+
+        class SecurityViolation(Exception):
+            message = "Cannot link to Dataset:42"
+
+        server_error = SecurityViolation("Traceback:\n  server stack trace line")
+        assert exception_reason(server_error) == "SecurityViolation: Cannot link to Dataset:42"
+
+
+class TestShortFailureReason:
+    """Tests for short_failure_reason."""
+
+    def test_cut_to_max_length(self):
+        from biomero_importer.utils.importer import short_failure_reason
+
+        reason = short_failure_reason("x" * 500)
+        assert len(reason) == 300
+        assert reason.endswith("...")
+        assert short_failure_reason("x" * 300) == "x" * 300
+
+    def test_known_path_with_spaces_becomes_file_name(self):
+        from biomero_importer.utils.importer import short_failure_reason
+
+        reason = short_failure_reason(
+            "Invalid file:\n\t/data/my folder/scan one.tif",
+            known_paths=("/data/my folder/scan one.tif",))
+        assert reason == "Invalid file: scan one.tif"
+
+    @pytest.mark.parametrize("text, expected", [
+        ("Cannot open /srv/omero/data/x.tif now", "Cannot open x.tif now"),
+        ("Cannot open C:\\Users\\someone\\x.tif now", "Cannot open x.tif now"),
+        ("Cannot open (/srv/omero/x.tif)", "Cannot open (x.tif)"),
+        ("Cannot open https://host/x/y.tif", "Cannot open https://host/x/y.tif"),
+        ("Either read and/or write", "Either read and/or write"),
+    ])
+    def test_other_absolute_paths_become_last_component(self, text, expected):
+        from biomero_importer.utils.importer import short_failure_reason
+
+        assert short_failure_reason(text) == expected

@@ -15,7 +15,7 @@ from collections import UserDict
 # Local module imports
 from .utils.initialize import finalize_dangling_orders_and_get_last_id, initialize_system, test_omero_connection
 from .utils.upload_order_manager import UploadOrderManager
-from .utils.importer import DataPackageImporter, use_register_zarr
+from .utils.importer import DataPackageImporter, exception_reason, use_register_zarr
 from .utils.ingest_tracker import (
     log_ingestion_step,
     prepare_ingest_tracker_for_worker,
@@ -186,7 +186,7 @@ class IngestionProcess:
             return package_uuid
 
         except Exception as e:
-            error_msg = f"Exception during import_data_package: {e}"
+            error_msg = f"Exception during import_data_package: {exception_reason(e)}"
             self.logger.error(error_msg, exc_info=True)
             failed_pkg = dict(self.data_package)
             failed_pkg['Description'] = error_msg
@@ -348,7 +348,7 @@ class DatabasePoller:
                 ingestion_process.import_data_package)
             future.add_done_callback(self.create_order_callback(uuid_val))
         except Exception as e:
-            err = f"Error processing order {order_dict.get('UUID')}: {e}"
+            err = f"Error processing order {order_dict.get('UUID')}: {exception_reason(e)}"
             self.logger.error(err, exc_info=True)
             failed = dict(order_dict)
             failed['Description'] = err
