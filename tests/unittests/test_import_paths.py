@@ -218,7 +218,6 @@ def test_import_zarr_never_registers_a_remote_shallow_resolved_store(
     register_zarr.assert_not_called()
 
 
-
 def link_folder(target, link):
     """Link ``link`` to folder ``target``; junction on Windows, else skip."""
     try:
