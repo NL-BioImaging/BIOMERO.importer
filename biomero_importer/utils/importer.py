@@ -89,6 +89,13 @@ PREPROC_RESULT_NAME = "name"
 PREPROC_RESULT_LOCAL_ALT = "local_alt_path"
 PREPROC_RESULT_LOCAL_FULL = "local_full_path"
 PREPROC_RESULT_METADATA = "metadata"
+# OMERO.biomero's upload folder in NL-BIOMERO, mounted into the importer.
+DEFAULT_UPLOADER_DESTINATION_DIR = "/tus_destination"
+ORDER_PATHS_REFUSED = (
+    "Order refused: every file must be a local path inside the import "
+    "folders (base_dir, IMPORT_MOUNT_PATH, UPLOADER_DESTINATION_DIR or "
+    "allowed_import_roots)."
+)
 
 
 @contextmanager
@@ -138,6 +145,125 @@ def omero_connection_keepalive(
                 "OMERO keepalive thread for %s did not stop",
                 operation_name,
             )
+
+
+def allowed_import_roots(config):
+    """Return the folders whose files import orders may reference.
+
+    Args:
+        config (dict): Importer settings; ``base_dir`` and the optional
+            ``allowed_import_roots`` list are read.
+
+    Returns:
+        list[str]: Configured roots, without duplicates.
+    """
+    roots = [
+        config.get("base_dir") or "/data",
+        os.getenv("IMPORT_MOUNT_PATH"),
+        os.getenv("UPLOADER_DESTINATION_DIR", DEFAULT_UPLOADER_DESTINATION_DIR),
+        *(config.get("allowed_import_roots") or []),
+    ]
+    return [root for root in dict.fromkeys(roots) if root]
+
+
+def _contains(root, path):
+    root = os.path.normcase(root)
+    try:
+        return os.path.commonpath([root, os.path.normcase(path)]) == root
+    except ValueError:
+        # Different drives on Windows, or a mix of absolute and relative.
+        return False
+
+
+@functools.lru_cache(maxsize=None)
+def parse_allowed_import_roots(value, mount_paths=()):
+    """Parse the ALLOWED_IMPORT_ROOTS variable into resolved folder paths.
+
+    Entries are separated by ``os.pathsep`` (``:`` on Linux). Commas are not
+    separators: they are legal in folder names, and splitting on them could
+    allow a broader folder than the one meant. Empty entries are dropped.
+    Relative entries, the filesystem root and entries that are or contain
+    one of ``mount_paths`` are ignored with a warning, so a mistake never
+    allows more than intended. Results are cached, so each warning is
+    logged once.
+
+    Returns:
+        tuple[str, ...]: The accepted folders, with symbolic links resolved.
+    """
+    logger = logging.getLogger(__name__)
+    if not value:
+        return ()
+    mounts = [os.path.realpath(mount) for mount in mount_paths if mount]
+    roots = []
+    for entry in str(value).split(os.pathsep):
+        entry = entry.strip()
+        if not entry:
+            continue
+        reason = None
+        if not os.path.isabs(entry):
+            reason = "not an absolute path"
+        else:
+            resolved = os.path.realpath(entry)
+            if os.path.dirname(resolved) == resolved:
+                reason = "the filesystem root"
+            elif any(_contains(resolved, mount) for mount in mounts):
+                reason = "the import mount or a folder containing it"
+        if reason:
+            logger.warning(
+                "Ignoring ALLOWED_IMPORT_ROOTS entry %r: %s", entry, reason
+            )
+            continue
+        if any(_contains(mount, resolved) for mount in mounts):
+            logger.warning(
+                "ALLOWED_IMPORT_ROOTS entry %r lies inside the import mount: "
+                "links in any group folder may reach it",
+                entry,
+            )
+        if resolved not in roots:
+            roots.append(resolved)
+    return tuple(roots)
+
+
+def allowed_link_targets(config):
+    """Return the folders that links inside the import folders may point to.
+
+    Read from the ALLOWED_IMPORT_ROOTS environment variable. Unlike the
+    ``allowed_import_roots`` setting, these folders cannot be named in an
+    order directly; they are only reachable through a link.
+    """
+    return list(parse_allowed_import_roots(
+        os.getenv("ALLOWED_IMPORT_ROOTS", ""),
+        (config.get("base_dir") or "/data", os.getenv("IMPORT_MOUNT_PATH")),
+    ))
+
+
+def is_allowed_import_path(path, roots, link_targets=()):
+    """Return whether an order file is a local path inside one of ``roots``.
+
+    URLs and relative paths are refused, so an order cannot make the importer
+    read a remote store. The normalised path must lie inside one of
+    ``roots``; after resolving symbolic links it must lie inside one of
+    ``roots`` or ``link_targets`` (resolved folders).
+    """
+    if (
+        not isinstance(path, str)
+        or "\x00" in path
+        or "://" in path
+        or not os.path.isabs(path)
+    ):
+        return False
+    try:
+        if not any(
+            _contains(os.path.abspath(root), os.path.abspath(path))
+            for root in roots
+        ):
+            return False
+        real_path = os.path.realpath(path)
+        return any(
+            _contains(os.path.realpath(root), real_path) for root in roots
+        ) or any(_contains(target, real_path) for target in link_targets)
+    except (TypeError, ValueError, OSError):
+        return False
 
 
 ENV_USE_REGISTER_ZARR = "USE_REGISTER_ZARR"
@@ -810,6 +936,11 @@ class DataPackageImporter:
                     logical_uri,
                     uri,
                 )
+
+        if not os.path.isabs(uri) or "://" in uri:
+            # Orders reference files on the import mount only; never open a
+            # remote store on an order's behalf.
+            raise ValueError("Only local Zarr paths can be imported")
 
         objs, zattrs, fields = register_zarr(
             conn,
@@ -1492,6 +1623,21 @@ class DataPackageImporter:
             if not (intended_username and group_name):
                 self.logger.error(
                     "Missing required user or group information in data package.")
+                return [], [], True
+
+            roots = allowed_import_roots(self.config)
+            link_targets = allowed_link_targets(self.config)
+            refused = [
+                path for path in self.data_package.get('Files') or []
+                if not is_allowed_import_path(path, roots, link_targets)
+            ]
+            if refused:
+                self.logger.warning(
+                    "Refusing order %s: %d file(s) outside %r, e.g. %r",
+                    self.data_package.get('UUID'), len(refused), roots,
+                    refused[0],
+                )
+                self.data_package['Description'] = ORDER_PATHS_REFUSED
                 return [], [], True
             # TODO: can we use this decorator instead? no?
             retry_count = 0
