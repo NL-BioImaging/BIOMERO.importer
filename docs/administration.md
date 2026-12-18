@@ -55,12 +55,15 @@ The system uses these environment variables:
 - `USE_REGISTER_ZARR`: Register OME-Zarr stores in place instead of
   importing them (default on; overrides `use_register_zarr` in the config
   file). Accepts `true`/`false`, `1`/`0`, `yes`/`no` or `on`/`off`, in any
-  case; the startup log shows the effective value. Registration uses
+  case, like every importer flag below; an empty value counts as unset, and
+  any other value logs a warning and keeps the default. The startup log shows
+  the effective value. Registration uses
   [omero-cli-zarr](https://github.com/ome/omero-cli-zarr/blob/v0.9.0/src/omero_zarr/zarr_import.py) and needs the `zarr-import` extra
   (`pip install "biomero-importer[zarr-import]"`, included in the NL-BIOMERO
   importer image) and omero-zarr-pixel-buffer on OMERO.server.
 - `BIOMERO_SHALLOW_ZARR`: Opt in to the native `biomero.shallow-zarr`
-  lifecycle operation. Existing orders are unchanged when false or absent.
+  lifecycle operation (default off; same values as `USE_REGISTER_ZARR`).
+  Existing orders are unchanged when false or absent.
   Enabling it requires installing the importer with its identity extra:
   `pip install "biomero-importer[identity]"`. The NL-BIOMERO importer image
   includes this extra. If the flag is enabled without ISCC-BIO,
