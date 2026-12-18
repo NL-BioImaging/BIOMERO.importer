@@ -1,10 +1,11 @@
 from copy import deepcopy
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 import zarr
+
+from omero_zarr import zarr_import
 
 from biomero_importer.utils import register
 
@@ -75,15 +76,10 @@ def test_register_label_saves_useful_window_without_changing_pixels(
     before = {p.relative_to(path): p.read_bytes()
               for p in path.rglob("*") if p.is_file()}
     conn, families, models = fake_connection()
-    monkeypatch.setattr(register, "load_families", lambda _: families)
-    monkeypatch.setattr(register, "load_models", lambda _: models)
-    monkeypatch.setattr(register, "set_external_info", lambda *args: None)
-    args = SimpleNamespace(uri=str(path), name="source_cells")
+    monkeypatch.setattr(zarr_import, "load_families", lambda _: families)
+    monkeypatch.setattr(zarr_import, "load_models", lambda _: models)
 
-    register.register_image(
-        conn, zarr.storage.LocalStore(str(path), read_only=True), args,
-        image_path=node_path,
-    )
+    register.register_zarr(conn, str(path / node_path), name="source_cells")
 
     saved = conn.getUpdateService().saveAndReturnObject.call_args_list
     rendering = saved[-1].args[0]
@@ -208,32 +204,29 @@ def test_two_dimensional_labels_without_channel_axis(monkeypatch):
 
 
 def test_scan_failure_prevents_image_creation(monkeypatch):
-    conn, families, models = fake_connection()
-    monkeypatch.setattr(register, "parse_image_metadata",
-                        lambda *args: ({"x": 10, "y": 10}, {}, "uint32"))
+    conn, _, _ = fake_connection()
+    import_image = MagicMock()
+    monkeypatch.setattr(register, "open_store", lambda *args: None)
+    monkeypatch.setattr(register, "load_attrs", lambda *args: label_attrs())
+    monkeypatch.setattr(zarr_import, "parse_image_metadata",
+                        lambda *args: ({"x": 10, "y": 10}, "uint32", {}))
+    monkeypatch.setattr(zarr_import, "import_image", import_image)
     monkeypatch.setattr(register, "load_array",
                         MagicMock(side_effect=OSError("Unreadable chunk")))
     with pytest.raises(OSError, match="Unreadable chunk"):
-        register.create_image(
-            conn, None, label_attrs(), "source_cells", families, models,
-            SimpleNamespace(uri="/data/source.zarr/labels/cells"),
-        )
-    conn.getPixelsService().createImage.assert_not_called()
+        register.register_zarr(conn, "/data/source.zarr/labels/cells")
+    import_image.assert_not_called()
 
 
 def test_label_root_uri_without_optional_image_label_metadata(monkeypatch):
-    conn, families, models = fake_connection()
     attrs = label_attrs()
     del attrs["image-label"]
     data = np.array([[[[[0, 90000]]]]], dtype=np.uint32)
     array = MagicMock(shape=data.shape, chunks=data.shape)
     array.__getitem__.side_effect = data.__getitem__
     monkeypatch.setattr(register, "load_array", lambda *args: array)
-    monkeypatch.setattr(register, "parse_image_metadata",
-                        lambda *args: ({"x": 2, "y": 1}, {}, "uint32"))
-    monkeypatch.setattr(register, "set_external_info", lambda *args: None)
-    _, rendering = register.create_image(
-        conn, None, attrs, "source_cells", families, models,
-        SimpleNamespace(uri="/data/source.zarr/labels/cells"),
-    )
-    assert rendering.getChannelBinding(0).inputEnd.val == 90000
+    monkeypatch.setattr(zarr_import, "parse_image_metadata",
+                        lambda *args: ({"x": 2, "y": 1}, "uint32", {}))
+    result = register.with_label_display(
+        None, attrs, "/data/source.zarr/labels/cells")
+    assert result["omero"]["channels"][0]["window"]["end"] == 90000

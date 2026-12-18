@@ -64,10 +64,9 @@ def test_registration_renews_expired_connection_before_start(
     fresh.keepAlive.return_value = True
     registered = MagicMock()
     registered.getId.return_value.getValue.return_value = 991
-    register_plate = MagicMock(return_value=registered)
+    register_plate = MagicMock(return_value=([registered], {"plate": {}}, []))
     monkeypatch.setattr(module, "SHALLOW_ZARR_ENABLED", False)
-    monkeypatch.setattr(register, "load_attrs", lambda store: {"plate": {}})
-    monkeypatch.setattr(register, "register_plate", register_plate)
+    monkeypatch.setattr(register, "register_zarr", register_plate)
     monkeypatch.setattr(register, "link_to_target", MagicMock())
     monkeypatch.setattr(importer, "ensure_import_annotations", MagicMock())
     result_path = tmp_path / "result.ome.zarr"
@@ -98,8 +97,7 @@ def test_registration_disconnect_is_not_replayed(
     original.keepAlive.return_value = True
     register_plate = MagicMock(side_effect=ConnectionError("session lost"))
     monkeypatch.setattr(module, "SHALLOW_ZARR_ENABLED", False)
-    monkeypatch.setattr(register, "load_attrs", lambda store: {"plate": {}})
-    monkeypatch.setattr(register, "register_plate", register_plate)
+    monkeypatch.setattr(register, "register_zarr", register_plate)
     result_path = tmp_path / "result.ome.zarr"
     result_path.mkdir()
 
@@ -153,9 +151,8 @@ def test_session_expiring_during_preparation_is_replaced_for_registration(
     monkeypatch.setattr(lifecycle, "ImportLifecycleEngine", lambda *args: engine)
     registered = MagicMock()
     registered.getId.return_value.getValue.return_value = 991
-    register_plate = MagicMock(return_value=registered)
-    monkeypatch.setattr(register, "load_attrs", lambda store: {"plate": {}})
-    monkeypatch.setattr(register, "register_plate", register_plate)
+    register_plate = MagicMock(return_value=([registered], {"plate": {}}, []))
+    monkeypatch.setattr(register, "register_zarr", register_plate)
     monkeypatch.setattr(register, "link_to_target", MagicMock())
     monkeypatch.setattr(importer, "ensure_import_annotations", MagicMock())
 
@@ -475,3 +472,25 @@ def test_post_registration_path_failure_preserves_exact_ids_not_booleans(
         assert failed[0][3] == 32
         assert 'registered Image IDs: [31, 32]' in importer.data_package['Description']
         assert importer._registered_objects
+
+
+def test_metadata_failure_reports_registered_ids_without_reimport(
+    importer, connections, monkeypatch,
+):
+    original, _, _, _ = connections
+    original.keepAlive.return_value = True
+    importer.import_zarr = MagicMock(side_effect=module.ZarrMetadataError(
+        [991], True, RuntimeError("channel save failed")))
+    annotate = MagicMock()
+    monkeypatch.setattr(importer, "ensure_import_annotations", annotate)
+
+    successful, failed = upload(importer, original)
+
+    assert not successful
+    assert failed[0][3] == 991
+    importer.import_zarr.assert_called_once()
+    description = importer.data_package["Description"]
+    assert "registered Plate IDs: [991]" in description
+    assert "do not reimport" in description
+    assert "channel save failed" in description
+    annotate.assert_not_called()
