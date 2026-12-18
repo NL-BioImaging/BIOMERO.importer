@@ -173,6 +173,52 @@ def test_import_zarr_registers_a_local_store(zarr_import):
     assert register_zarr.call_args.args[1] == "/data/group/image.zarr"
 
 
+@pytest.fixture
+def shallow_import(zarr_import, monkeypatch):
+    """``import_zarr`` with shallow registration on and a stubbed resolver."""
+    from types import SimpleNamespace
+    from biomero_importer.utils import result_zarr
+
+    importer, conn, register_zarr = zarr_import
+    monkeypatch.setattr(module, "SHALLOW_ZARR_ENABLED", True)
+
+    def resolve_to(path):
+        registration = SimpleNamespace(
+            registration_path=path, plate_label_name=None, kind="image",
+            plate_label_paths={"labels": "/data/group/labels.zarr"},
+        )
+        monkeypatch.setattr(
+            result_zarr, "resolve_shallow_registration",
+            lambda *args, **kwargs: registration,
+        )
+
+    return importer, conn, register_zarr, resolve_to
+
+
+def test_import_zarr_registers_a_local_shallow_resolved_store(shallow_import):
+    importer, conn, register_zarr, resolve_to = shallow_import
+    resolve_to("/data/group/backing.zarr")
+
+    importer.import_zarr(conn, uri="/data/group/image.zarr", target=1)
+
+    assert register_zarr.call_args.args[1] == "/data/group/backing.zarr"
+    assert register_zarr.call_args.kwargs["plate_label_paths"] == {
+        "labels": "/data/group/labels.zarr"}
+
+
+@pytest.mark.parametrize("resolved", REMOTE_OR_RELATIVE)
+def test_import_zarr_never_registers_a_remote_shallow_resolved_store(
+        shallow_import, resolved):
+    importer, conn, register_zarr, resolve_to = shallow_import
+    resolve_to(resolved)
+
+    with pytest.raises(ValueError, match="Only local Zarr paths"):
+        importer.import_zarr(conn, uri="/data/group/image.zarr", target=1)
+
+    register_zarr.assert_not_called()
+
+
+
 def link_folder(target, link):
     """Link ``link`` to folder ``target``; junction on Windows, else skip."""
     try:
