@@ -140,21 +140,37 @@ def test_order_inside_configured_roots_proceeds(monkeypatch, roots):
     assert "Description" not in importer.data_package
 
 
-@pytest.mark.parametrize("uri", REMOTE_OR_RELATIVE)
-def test_import_zarr_never_opens_a_remote_store(monkeypatch, uri):
-    import zarr
+@pytest.fixture
+def zarr_import(monkeypatch):
+    """An importer for ``import_zarr`` with the omero-cli-zarr registration mocked."""
+    from biomero_importer.utils import register
 
     importer, _ = make_importer(monkeypatch, [], {})
     monkeypatch.setattr(module, "SHALLOW_ZARR_ENABLED", False)
-    from_url = MagicMock()
-    monkeypatch.setattr(zarr.storage.FsspecStore, "from_url", from_url)
+    register_zarr = MagicMock(return_value=([], {}, []))
+    monkeypatch.setattr(register, "register_zarr", register_zarr)
+    monkeypatch.setattr(register, "set_registered_metadata", MagicMock())
     conn = MagicMock()
     conn.keepAlive.return_value = True
+    return importer, conn, register_zarr
 
-    with pytest.raises(ValueError):
+
+@pytest.mark.parametrize("uri", REMOTE_OR_RELATIVE)
+def test_import_zarr_never_registers_a_remote_store(zarr_import, uri):
+    importer, conn, register_zarr = zarr_import
+
+    with pytest.raises(ValueError, match="Only local Zarr paths"):
         importer.import_zarr(conn, uri=uri, target=1)
 
-    from_url.assert_not_called()
+    register_zarr.assert_not_called()
+
+
+def test_import_zarr_registers_a_local_store(zarr_import):
+    importer, conn, register_zarr = zarr_import
+
+    importer.import_zarr(conn, uri="/data/group/image.zarr", target=1)
+
+    assert register_zarr.call_args.args[1] == "/data/group/image.zarr"
 
 
 def link_folder(target, link):
