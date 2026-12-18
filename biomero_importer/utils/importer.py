@@ -143,6 +143,23 @@ def omero_connection_keepalive(
 ENV_USE_REGISTER_ZARR = "USE_REGISTER_ZARR"
 
 
+class ZarrMetadataError(RuntimeError):
+    """Zarr objects were registered, but saving their metadata failed.
+
+    Carries the registered IDs so the caller records them instead of
+    registering the store again.
+    """
+
+    def __init__(self, image_ids, is_plate, cause):
+        object_type = "Plate" if is_plate else "Image"
+        super().__init__(
+            f"Registered {object_type} IDs {image_ids}, but saving their "
+            f"Zarr metadata failed: {cause}"
+        )
+        self.image_ids = image_ids
+        self.is_plate = is_plate
+
+
 def use_register_zarr(config: dict) -> bool:
     """Whether Zarr stores are registered in place rather than imported.
 
@@ -762,7 +779,8 @@ class DataPackageImporter:
         # omero-cli-zarr creates the objects (omero_zarr.zarr_import, which
         # replaced BioNGFF/omero-import-utils metadata/register.py);
         # register.py adds the BIOMERO parts.
-        from .register import link_to_target, register_zarr
+        from .register import (link_to_target, register_zarr,
+                               set_registered_metadata)
 
         logical_uri = str(uri)
         file_title = _zarr_import_title(uri)
@@ -793,7 +811,7 @@ class DataPackageImporter:
                     uri,
                 )
 
-        objs, zattrs = register_zarr(
+        objs, zattrs, fields = register_zarr(
             conn,
             uri,
             name=file_title,
@@ -842,6 +860,10 @@ class DataPackageImporter:
 
         image_ids = [obj.getId().getValue() for obj in objs]
         is_plate = "plate" in zattrs
+        try:
+            set_registered_metadata(conn, fields)
+        except Exception as error:
+            raise ZarrMetadataError(image_ids, is_plate, error) from error
         if image_ids:
             self.imported = True
             self.logger.info(f'Import successfully for {logical_uri}')
@@ -1181,6 +1203,8 @@ class DataPackageImporter:
                         (file_path, upload_target, os.path.basename(file_path), None))
             except Exception as e:
                 self.logger.error(f"Error uploading file {file_path}: {e}")
+                if isinstance(e, ZarrMetadataError):
+                    image_ids, zarr_is_plate = e.image_ids, e.is_plate
                 if not registered_ids:
                     # Registration can succeed before symlink/path processing
                     # fails. Retain its returned IDs even before annotation.

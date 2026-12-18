@@ -4,31 +4,32 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 import zarr
-from omero.model import FamilyI, LengthI, LogicalChannelI, RenderingModelI
+from omero.model import ChannelI, LengthI, LogicalChannelI, PixelsI
 from omero.model.enums import UnitsLength
-from omero.rtypes import rstring
+from omero.rtypes import rint
 
 from biomero_importer.utils import register
 
 
-def channel_context(count=2):
-    conn = MagicMock()
-    conn.getPixelsService().createImage.return_value.getValue.return_value = 42
-    image = conn.getObject.return_value
-    image.id = 42
-    image.getPrimaryPixels().getId.return_value = 43
-    logical = [LogicalChannelI() for _ in range(count)]
-    channels = []
-    for obj in logical:
-        channel = MagicMock()
-        channel.getLogicalChannel.return_value._obj = obj
-        channels.append(channel)
-    image.getChannels.return_value = channels
-    family = FamilyI()
-    family.value = rstring("linear")
-    model = RenderingModelI()
-    model.value = rstring("rgb")
-    return conn, image, logical, [family], [model]
+def loaded_pixels(count=2, pixels_id=43):
+    """Pixels as getObjects(..., opts={"load_channels": True}) returns them."""
+    pixels = PixelsI(pixels_id, True)
+    for size in ("SizeT", "SizeC", "SizeZ"):
+        getattr(pixels, "set" + size)(rint(1))
+    logical = []
+    for _ in range(count):
+        channel = ChannelI()
+        channel.setLogicalChannel(LogicalChannelI())
+        pixels.addChannel(channel)
+        logical.append(channel.getLogicalChannel())
+    return pixels, logical
+
+
+def loaded_image(image_id, pixels):
+    image = MagicMock()
+    image.getId.return_value = image_id
+    image._obj.getPrimaryPixels.return_value = pixels
+    return image
 
 
 @pytest.mark.parametrize("zarr_format", [2, 3])
@@ -42,7 +43,7 @@ def test_registration_persists_channel_wavelengths_without_changing_store(
         "multiscales": [{
             "axes": [{"name": name} for name in ("t", "c", "z", "y", "x")],
             "datasets": [{"path": "s0", "coordinateTransformations": [
-                {"type": "scale", "scale": [1, 1, 1, 1, 1]},
+                {"type": "scale", "scale": [1, 1, 2, 1, 1]},
             ]}],
         }],
         "omero": {"channels": [
@@ -61,20 +62,22 @@ def test_registration_persists_channel_wavelengths_without_changing_store(
         root.attrs.update(attrs)
     before = {p.relative_to(path): p.read_bytes()
               for p in path.rglob("*") if p.is_file()}
-    conn, image, logical, _, _ = channel_context()
+    omero_pixels, logical = loaded_pixels()
+    conn = MagicMock()
+    conn.getObjects.return_value = [loaded_image(42, omero_pixels)]
 
-    register.set_image_metadata(
-        conn, zarr.storage.LocalStore(path, read_only=True), 42,
+    register.set_registered_metadata(
+        conn, [(42, zarr.storage.LocalStore(path, read_only=True), None, True)],
     )
 
-    conn.getObject.assert_called_once_with("Image", 42)
-    image.getChannels.assert_called_once_with(noRE=True)
+    conn.getObjects.assert_called_once_with(
+        "Image", [42], opts={"load_channels": True})
     for obj, ex, em in zip(logical, [488, 561], [520, 600]):
         assert obj.excitationWave.getValue() == pytest.approx(ex)
         assert obj.emissionWave.getValue() == pytest.approx(em)
         assert obj.excitationWave.getUnit() == UnitsLength.NANOMETER
         assert obj.emissionWave.getUnit() == UnitsLength.NANOMETER
-    conn.getUpdateService().saveAndReturnArray.assert_called_once_with(logical)
+    conn.getUpdateService().saveArray.assert_called_once_with(logical)
     assert {p.relative_to(path): p.read_bytes()
             for p in path.rglob("*") if p.is_file()} == before
 
@@ -94,32 +97,31 @@ def test_absent_or_invalid_wavelength_is_not_kept(entry):
 
 @pytest.mark.parametrize("unit", ["um", "\u00b5m", "\u03bcm", "MICROMETER"])
 def test_unit_conversion_preserves_unspecified_channel_metadata(unit):
-    conn, image, logical, _, _ = channel_context(2)
+    pixels, logical = loaded_pixels(2)
     logical[0].emissionWave = LengthI(650, UnitsLength.NANOMETER)
     metadata = {"channels": [
         {"excitation_wavelength": 0.488, "excitation_wavelength_unit": unit},
         {"label": "Unspecified"},
     ]}
     before = deepcopy(metadata)
-    register.save_channel_wavelengths(
-        conn, image, register.channel_wavelengths(metadata))
+    changed = register.logical_channels(
+        pixels, register.channel_wavelengths(metadata))
     assert logical[0].excitationWave.getValue() == pytest.approx(488)
     assert logical[0].emissionWave.getValue() == 650
     assert logical[1].excitationWave is None
     assert logical[1].emissionWave is None
-    saved = conn.getUpdateService().saveAndReturnArray
-    saved.assert_called_once_with([logical[0]])
+    assert changed == [logical[0]]
     assert metadata == before
 
 
 def test_invalid_value_does_not_discard_other_valid_wavelength(caplog):
-    conn, image, logical, _, _ = channel_context(1)
-    register.save_channel_wavelengths(
-        conn, image, register.channel_wavelengths({"channels": [{
+    pixels, logical = loaded_pixels(1)
+    changed = register.logical_channels(
+        pixels, register.channel_wavelengths({"channels": [{
             "excitation_wavelength": "not a number",
             "emission_wavelength": 520,
         }]}))
     assert logical[0].excitationWave is None
     assert logical[0].emissionWave.getValue() == 520
     assert "wavelength" in caplog.text.lower()
-    conn.getUpdateService().saveAndReturnArray.assert_called_once_with(logical)
+    assert changed == logical
