@@ -223,4 +223,5 @@ The system includes comprehensive error handling:
 - **Dangling Orders**: Automatically marks stale orders as failed on startup
 - **Retry Logic**: Database operations include retry mechanisms
 - **Detailed Logging**: All operations are logged with appropriate detail levels
+- **Failed Imports**: A failed order's description holds one short reason per failed file, in the reader's own words and without stack traces. After 20 files, the others are only counted. The full error is in `logs/cli.<UUID>_<n>.errs` and the importer log (`app.logs`).
 - **Graceful Shutdown**: Waits for running imports on stop (see [Container shutdown](#container-shutdown))

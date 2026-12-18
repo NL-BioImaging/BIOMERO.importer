@@ -494,3 +494,133 @@ def test_metadata_failure_reports_registered_ids_without_reimport(
     assert "do not reimport" in description
     assert "channel save failed" in description
     annotate.assert_not_called()
+
+
+def write_errs(tmp_path, monkeypatch, name, content):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'logs').mkdir()
+    (tmp_path / 'logs' / name).write_text(content)
+
+
+ERRS_INVALID_TIFF = (
+    "2026-12-01 10:00:00,000 [main] ERROR ome.formats.importer.cli.ErrorHandler - "
+    "FILE_EXCEPTION: /data/in/scan.tif\n"
+    "loci.formats.FormatException: Invalid TIFF file: /data/in/scan.tif\n"
+    "    at loci.formats.in.TiffReader.initFile(TiffReader.java:100)\n"
+)
+
+
+def test_rejected_dataset_file_records_reader_reason(
+    importer, connections, monkeypatch, tmp_path,
+):
+    original, _, _, _ = connections
+    write_errs(tmp_path, monkeypatch, 'cli.original-order_0.errs', ERRS_INVALID_TIFF)
+    monkeypatch.setattr(module.os.path, 'isfile', lambda _: True)
+    monkeypatch.setattr(module.ezomero, 'ezimport', lambda **_: None)
+
+    successful, failed = importer.upload_files(
+        original, ['/data/in/scan.tif'], dataset_id=42)
+
+    assert not successful and failed
+    description = importer.data_package['Description']
+    assert description == (
+        "Import failed for /data/in/scan.tif targeting Dataset 42. "
+        "Reconcile any registered objects before retrying: "
+        "FILE_EXCEPTION: scan.tif; FormatException: Invalid TIFF file: scan.tif "
+        "(see cli.original-order_0.errs)")
+
+
+def test_rejected_screen_file_records_reader_reason_not_unpack_error(
+    importer, connections, monkeypatch, tmp_path,
+):
+    original, _, _, _ = connections
+    write_errs(tmp_path, monkeypatch, 'cli.original-order_0.errs', ERRS_INVALID_TIFF)
+    cli = MagicMock()
+    cli.rv = 1
+    monkeypatch.setattr(module, 'CLI', lambda: cli)
+    importer.get_plate_ids = MagicMock(return_value=None)
+
+    successful, failed = importer.upload_files(
+        original, ['/data/in/scan.tif'], screen_id=42)
+
+    assert not successful and failed
+    description = importer.data_package['Description']
+    assert 'Screen 42' in description
+    assert 'FormatException: Invalid TIFF file: scan.tif' in description
+    assert 'unpack' not in description
+    assert 'TiffReader' not in description
+
+
+class SecurityViolation(Exception):
+    message = "Cannot link to Dataset:42"
+
+
+@pytest.mark.parametrize('outcome, expected', [
+    ([], module.NO_REASON_RECORDED),
+    (SecurityViolation("Traceback:\n  server stack trace line"),
+     "SecurityViolation: Cannot link to Dataset:42"),
+])
+def test_rejection_without_errs_reason_uses_fixed_sentence_or_exception(
+    importer, connections, monkeypatch, tmp_path, outcome, expected,
+):
+    original, _, _, _ = connections
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(module.os.path, 'isfile', lambda _: True)
+    if isinstance(outcome, Exception):
+        importer.import_dataset = MagicMock(side_effect=outcome)
+    else:
+        importer.import_dataset = MagicMock(return_value=outcome)
+
+    importer.upload_files(original, ['/data/in/scan.tif'], dataset_id=42)
+
+    description = importer.data_package['Description']
+    assert description.endswith(f"retrying: {expected}")
+    assert 'stack trace' not in description
+
+
+def test_post_registration_failure_keeps_ids_and_shortens_error(
+    importer, connections, tmp_path,
+):
+    original, _, _, _ = connections
+    local_file = tmp_path / 'converted.tif'
+    local_file.touch()
+    importer.import_dataset = MagicMock(return_value=[31])
+    importer.get_image_paths = MagicMock(
+        side_effect=ConnectionError('lost\n  at stack line'))
+
+    importer.upload_files(
+        original, ['/data/original.tif'], dataset_id=42, local_paths=[str(local_file)])
+
+    description = importer.data_package['Description']
+    assert 'registered Image IDs: [31]' in description
+    assert 'do not reimport' in description
+    assert description.endswith('Error: ConnectionError: lost')
+
+
+def test_description_lists_twenty_failed_files_then_counts_the_rest(
+    importer, connections, monkeypatch,
+):
+    original, _, _, _ = connections
+    monkeypatch.setattr(module.os.path, 'isfile', lambda _: True)
+    importer.import_dataset = MagicMock(return_value=None)
+    files = [f'/data/in/scan{i}.tif' for i in range(25)]
+
+    importer.upload_files(original, files, dataset_id=42)
+
+    lines = importer.data_package['Description'].splitlines()
+    assert len(lines) == 21
+    assert lines[19].startswith('Import failed for /data/in/scan19.tif')
+    assert lines[20] == '5 more files failed; see the importer log.'
+
+
+def test_unexpected_error_description_has_no_server_stack_trace(importer, monkeypatch):
+    importer.import_data_package = MagicMock(
+        side_effect=RuntimeError('boom\n  server stack trace line'))
+    monkeypatch.setattr(main, 'DataPackageImporter', lambda *args: importer)
+    logged = MagicMock()
+    monkeypatch.setattr(main, 'log_ingestion_step', logged)
+
+    main.IngestionProcess(importer.data_package, {}, None).import_data_package()
+
+    description = logged.call_args.args[0]['Description']
+    assert description == 'Exception during import_data_package: RuntimeError: boom'
