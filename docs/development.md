@@ -139,12 +139,32 @@ Use a repository-local Python 3.12 virtual environment. Install the matching
 before installing the test dependencies; do not build Ice from source.
 
 ```sh
-python -m pip install -e '.[test,identity]'
+python -m pip install -e '.[test,identity,zarr-import]'
 python -m pip check
 python -m pytest tests/unittests/ --cov=biomero_importer --cov-report=term-missing -v
 ```
 
 GitHub Actions runs the same unit suite and lint checks for pull requests.
+
+## omero-cli-zarr
+
+Zarr registration calls `omero_zarr.zarr_import` from
+[omero-cli-zarr](https://github.com/ome/omero-cli-zarr), pinned below the next
+minor release in the `zarr-import` extra (`pyproject.toml`). To raise the cap:
+
+1. Read the upstream changes to `zarr_import.py`, in particular the signatures
+   of `import_zarr`, `import_plate`, `import_image`, `create_image` and
+   `parse_image_metadata`, and how `set_external_info` writes `lsid`.
+2. Update `tests/unittests/test_zarr_registration.py`, which pins those
+   signatures, and run the unit suite.
+3. Register an image, a bioformats2raw store with and without
+   `OME/METADATA.ome.xml`, a Plate and a label Plate on a test stack, and check
+   that they open in OMERO and in BIOMERO.ZarrViewer.
+4. Check whether upstream still loses the pixel sizes of an image without
+   `omero` rendering metadata: `create_image` keeps `image._obj` and then sets
+   the sizes on the copy `getPrimaryPixels()` loads, which is not saved.
+   `register.save_pixel_sizes` saves them again; once upstream saves them, it
+   only finds equal values and saves nothing.
 
 ## Documentation
 

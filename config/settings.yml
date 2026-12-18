@@ -28,7 +28,7 @@ skip_thumbnails: true
 skip_upgrade: true
 # Connection timeout in milliseconds
 ttl_for_user_conn: 60000
-# Use ADI zarr register script to register ome-zarrs - requires omero-zarr-pixel-buffer
+# Register OME-Zarr in place with omero-cli-zarr (zarr-import extra) - requires omero-zarr-pixel-buffer
 use_register_zarr: true
 # Annotation namespace for OMERO metadata (default: "biomero.import")
 # Can be customized to maintain compatibility with existing systems

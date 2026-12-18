@@ -1,5 +1,4 @@
 from copy import deepcopy
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -34,7 +33,7 @@ def channel_context(count=2):
 
 @pytest.mark.parametrize("zarr_format", [2, 3])
 def test_registration_persists_channel_wavelengths_without_changing_store(
-        tmp_path, monkeypatch, zarr_format):
+        tmp_path, zarr_format):
     path = tmp_path / "source.ome.zarr"
     root = zarr.open_group(path, mode="w", zarr_format=zarr_format)
     pixels = np.arange(24, dtype=np.uint16).reshape(1, 2, 1, 3, 4)
@@ -62,16 +61,13 @@ def test_registration_persists_channel_wavelengths_without_changing_store(
         root.attrs.update(attrs)
     before = {p.relative_to(path): p.read_bytes()
               for p in path.rglob("*") if p.is_file()}
-    conn, image, logical, families, models = channel_context()
-    monkeypatch.setattr(register, "load_families", lambda _: families)
-    monkeypatch.setattr(register, "load_models", lambda _: models)
-    monkeypatch.setattr(register, "set_external_info", lambda *args: None)
+    conn, image, logical, _, _ = channel_context()
 
-    register.register_image(
-        conn, zarr.storage.LocalStore(path, read_only=True),
-        SimpleNamespace(uri=str(path), name="source"),
+    register.set_image_metadata(
+        conn, zarr.storage.LocalStore(path, read_only=True), 42,
     )
 
+    conn.getObject.assert_called_once_with("Image", 42)
     image.getChannels.assert_called_once_with(noRE=True)
     for obj, ex, em in zip(logical, [488, 561], [520, 600]):
         assert obj.excitationWave.getValue() == pytest.approx(ex)
@@ -92,11 +88,8 @@ def test_registration_persists_channel_wavelengths_without_changing_store(
     {"excitation_wavelength": 488, "excitation_wavelength_unit": "pixels"},
     {"excitation_wavelength": 488, "excitation_wavelength_unit": "unknown"},
 ])
-def test_absent_or_invalid_wavelength_does_not_fetch_or_update_channels(entry):
-    conn, image, _, _, _ = channel_context(1)
-    register.set_channel_wavelengths(conn, image, {"channels": [entry]})
-    image.getChannels.assert_not_called()
-    conn.getUpdateService().saveAndReturnArray.assert_not_called()
+def test_absent_or_invalid_wavelength_is_not_kept(entry):
+    assert not any(register.channel_wavelengths({"channels": [entry]}))
 
 
 @pytest.mark.parametrize("unit", ["um", "\u00b5m", "\u03bcm", "MICROMETER"])
@@ -108,7 +101,8 @@ def test_unit_conversion_preserves_unspecified_channel_metadata(unit):
         {"label": "Unspecified"},
     ]}
     before = deepcopy(metadata)
-    register.set_channel_wavelengths(conn, image, metadata)
+    register.save_channel_wavelengths(
+        conn, image, register.channel_wavelengths(metadata))
     assert logical[0].excitationWave.getValue() == pytest.approx(488)
     assert logical[0].emissionWave.getValue() == 650
     assert logical[1].excitationWave is None
@@ -120,9 +114,11 @@ def test_unit_conversion_preserves_unspecified_channel_metadata(unit):
 
 def test_invalid_value_does_not_discard_other_valid_wavelength(caplog):
     conn, image, logical, _, _ = channel_context(1)
-    register.set_channel_wavelengths(conn, image, {"channels": [{
-        "excitation_wavelength": "not a number", "emission_wavelength": 520,
-    }]})
+    register.save_channel_wavelengths(
+        conn, image, register.channel_wavelengths({"channels": [{
+            "excitation_wavelength": "not a number",
+            "emission_wavelength": 520,
+        }]}))
     assert logical[0].excitationWave is None
     assert logical[0].emissionWave.getValue() == 520
     assert "wavelength" in caplog.text.lower()

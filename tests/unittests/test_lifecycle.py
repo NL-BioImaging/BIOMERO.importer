@@ -832,8 +832,11 @@ def test_committed_prune_without_manifest_raises(tmp_path):
 
 
 @pytest.mark.parametrize("value, default, expected", [
-    (None, False, False), (None, True, True), ("TRUE", False, True),
-    (" true ", False, True), ("false", True, False), ("yes", True, False),
+    (None, False, False), (None, True, True), ("", True, True),
+    ("  ", False, False), ("TRUE", False, True), (" true ", False, True),
+    ("1", False, True), ("Yes", False, True), ("on", False, True),
+    ("false", True, False), ("0", True, False), ("NO", True, False),
+    ("off", True, False),
 ])
 def test_env_flag_is_parsed_in_one_place(monkeypatch, value, default, expected):
     from biomero_importer.utils.shallow_settings import env_flag_enabled
@@ -842,6 +845,17 @@ def test_env_flag_is_parsed_in_one_place(monkeypatch, value, default, expected):
     else:
         monkeypatch.setenv("FLAG_UNDER_TEST", value)
     assert env_flag_enabled("FLAG_UNDER_TEST", default) is expected
+
+
+@pytest.mark.parametrize("default", [False, True])
+def test_invalid_env_flag_warns_and_keeps_its_default(
+        monkeypatch, caplog, default):
+    from biomero_importer.utils.shallow_settings import env_flag_enabled
+    monkeypatch.setenv("FLAG_UNDER_TEST", "disabled")
+    with caplog.at_level("WARNING"):
+        assert env_flag_enabled("FLAG_UNDER_TEST", default) is default
+    assert "FLAG_UNDER_TEST" in caplog.text
+    assert "'disabled'" in caplog.text
 
 
 def test_shared_flag_parser_is_used_by_importer_module(monkeypatch):

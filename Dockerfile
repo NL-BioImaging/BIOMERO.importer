@@ -126,12 +126,12 @@ COPY . /auto-importer
 # Supply the release tag explicitly so local release builds retain their version.
 ARG BIOMERO_IMPORTER_VERSION
 RUN if [ -n "$BIOMERO_IMPORTER_VERSION" ]; then \
-        SETUPTOOLS_SCM_PRETEND_VERSION_FOR_BIOMERO_IMPORTER="$BIOMERO_IMPORTER_VERSION" pip install '/auto-importer[identity]'; \
+        SETUPTOOLS_SCM_PRETEND_VERSION_FOR_BIOMERO_IMPORTER="$BIOMERO_IMPORTER_VERSION" pip install '/auto-importer[identity,zarr-import]'; \
     elif [ -d "/auto-importer/.git" ]; then \
         git config --global --add safe.directory /auto-importer && \
-        pip install '/auto-importer[identity]'; \
+        pip install '/auto-importer[identity,zarr-import]'; \
     else \
-        SETUPTOOLS_SCM_PRETEND_VERSION_FOR_BIOMERO_IMPORTER=0.0.0 pip install '/auto-importer[identity]'; \
+        SETUPTOOLS_SCM_PRETEND_VERSION_FOR_BIOMERO_IMPORTER=0.0.0 pip install '/auto-importer[identity,zarr-import]'; \
     fi
 
 # Fail the build if subsequent dependency installation regresses either environment.
