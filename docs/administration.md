@@ -182,7 +182,7 @@ Running imports are waited for until Docker's stop timeout (10 seconds by
 default); an import still running then is ended and marked failed on the next
 startup. The log shows "Polling stopped", "Waiting for N running import(s)
 to finish", "Running imports finished" and, last, "Shutdown complete". Orders
-queued but not yet started stay pending and are imported after the restart.
+queued but not yet picked up by the importer stay pending and are imported after the restart.
 Check active work before a planned stop, and raise the service's
 `stop_grace_period` in Docker Compose to give long imports more time.
 
@@ -231,7 +231,7 @@ This creates a test upload order and verifies the complete ingestion pipeline.
 The system includes comprehensive error handling:
 
 - **Dangling Orders**: On startup, orders that had started but not finished
-  are marked failed with the reason; queued orders that never started are
+  are marked failed with the reason (an order waiting for a free worker counts as started); queued orders that never started are
   resumed, or failed when older than `RESUME_PENDING_MAX_AGE_HOURS`
 - **Retry Logic**: Database operations include retry mechanisms
 - **Detailed Logging**: All operations are logged with appropriate detail levels
