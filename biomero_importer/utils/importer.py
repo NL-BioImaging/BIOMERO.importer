@@ -79,6 +79,19 @@ RETRYABLE_IMPORT_ERRORS = [
     'Ice.TimeoutException',
 ]
 
+# Bounds of the failure reasons stored in an order's description, which the
+# Import Monitor and the script message show to members as they are.
+MAX_REASON_LENGTH = 300  # Characters kept of one failure reason
+MAX_FILE_FAILURE_LINES = 20  # Failed files listed in a description; the rest are counted
+MAX_ERRS_READ_BYTES = 1024 * 1024  # Part of a .errs file searched for the reason
+NO_REASON_RECORDED = "OMERO rejected the file without an error message"
+ERRS_ERROR_RECORD = re.compile(r"\sERROR\s+\S+\s+-\s+(?P<message>.+)$")
+ERRS_EXCEPTION_HEADER = re.compile(
+    r"^(?:\w+\.)*(?P<name>\w*(?:Exception|Error))(?::\s*(?P<message>.*))?$"
+)
+OMITTED_FAILURES_LINE = re.compile(r"^\d+ more files failed; see the importer log\.$")
+ABSOLUTE_PATH = re.compile(r"(?<![\w:/.])/(?:[^\s/;,'\"()]+/)*[^\s/;,'\"()]+|(?<!\w)[A-Za-z]:[\\/][^\s;,'\"()]*")
+
 # Canonical keys for storing preprocessing artifacts on the data_package
 PREPROC_META_KEY = "_preprocessing_metadata"
 PREPROC_RESULTS_KEY = "_preprocessing_results"
@@ -361,6 +374,85 @@ def is_retryable_import_error(errs_file, logger=None):
         if logger:
             logger.warning(f"Could not read errs file {errs_file}: {e}")
     return False, None
+
+
+def import_error_reason(errs_file):
+    """
+    Read why the OMERO CLI import failed from its .errs file.
+
+    Takes the message of the first ERROR record, plus the exception that
+    follows it when that says more (an empty or "null" message adds only the
+    exception name). Stack lines are never returned.
+
+    Args:
+        errs_file (str): Path of the .errs file written by the CLI import.
+
+    Returns:
+        str | None: The reason, or None when there is no ERROR record or the
+            file cannot be read.
+    """
+    try:
+        with open(errs_file, 'r', errors='replace') as f:
+            lines = f.read(MAX_ERRS_READ_BYTES).splitlines()
+    except OSError:
+        return None
+    for i, line in enumerate(lines):
+        record = ERRS_ERROR_RECORD.search(line)
+        if not record:
+            continue
+        reason = record.group('message').strip()
+        header = ERRS_EXCEPTION_HEADER.match(lines[i + 1].strip()) if i + 1 < len(lines) else None
+        if header:
+            exception_message = (header.group('message') or '').strip()
+            exception = header.group('name')
+            if exception_message and exception_message != 'null':
+                exception = f"{exception}: {exception_message}"
+            reason = f"{reason}; {exception}"
+        return reason
+    return None
+
+
+def exception_reason(exc):
+    """
+    Describe an exception in one line: its class and the first line of its message.
+
+    OMERO server errors carry the server's text in ``message``, while their
+    ``str()`` holds the whole server stack trace.
+
+    Args:
+        exc (Exception): The exception to describe.
+
+    Returns:
+        str: The class name, followed by the message when there is one.
+    """
+    message = getattr(exc, 'message', None)
+    if not isinstance(message, str) or not message.strip():
+        message = str(exc)
+    first_line = next((line.strip() for line in message.splitlines() if line.strip()), '')
+    name = type(exc).__name__
+    return f"{name}: {first_line}" if first_line else name
+
+
+def short_failure_reason(text, known_paths=(), max_length=MAX_REASON_LENGTH):
+    """
+    Reduce a failure text to one short line fit to show to a member.
+
+    The paths of the order are replaced by their file name and any other
+    absolute path by its last component, so server paths stay out of the text.
+
+    Args:
+        text (str): The failure text.
+        known_paths (Iterable[str | None]): Paths of the order to shorten to a file name.
+        max_length (int): Length at which the text is cut and ends in "...".
+
+    Returns:
+        str: The single-line reason.
+    """
+    for path in sorted(filter(None, map(str, known_paths)), key=len, reverse=True):
+        text = text.replace(path, re.split(r"[\\/]", path.rstrip("\\/"))[-1])
+    text = ABSOLUTE_PATH.sub(lambda m: re.split(r"[\\/]", m.group())[-1], text)
+    text = " ".join(text.split())
+    return text if len(text) <= max_length else text[:max_length - 3] + "..."
 
 
 def is_retryable_podman_run_error(output_lines):
@@ -815,6 +907,9 @@ class DataPackageImporter:
         self.imported = False
         self._registration_started = False
         self._registered_objects = []
+        self._errs_file = None  # .errs file of the CLI import of the current file
+        self._unregistered_failures = 0  # Files that registered nothing and got a line
+        self._omitted_failures = 0  # Such files left out of the description
 
     @connection
     def import_to_omero(self, conn, file_path, target_id, target_type, uuid, transfer_type="ln_s", depth=None, log_id=None, return_image_ids=False):
@@ -834,6 +929,7 @@ class DataPackageImporter:
             '--file', f"logs/cli.{log_id}.logs",
             '--errs', f"logs/cli.{log_id}.errs",
         ]
+        self._errs_file = f"logs/cli.{log_id}.errs"
         if 'parallel_upload_per_worker' in self.config:
             arguments += ['--parallel-upload',
                           str(self.config['parallel_upload_per_worker'])]
@@ -1084,6 +1180,7 @@ class DataPackageImporter:
             attempt_log_id = f"{log_id}_attempt{attempt}" if attempt > 1 else log_id
             kwargs['file'] = f"logs/cli.{attempt_log_id}.logs"
             kwargs['errs'] = f"logs/cli.{attempt_log_id}.errs"
+            self._errs_file = kwargs['errs']
 
             self.logger.debug(f"EZImport (attempt {attempt}/{IMPORT_MAX_RETRIES}): {conn} {target} {int(dataset)} {kwargs}")
             result = ezomero.ezimport(conn=conn, target=target, dataset=int(dataset), **kwargs)
@@ -1120,6 +1217,66 @@ class DataPackageImporter:
                 self.imported = False
                 return result
 
+    def failure_reason(self, exc, known_paths):
+        """
+        Pick the reason a file failed to import, for the order's description.
+
+        Prefers the reason in the .errs file of the CLI import that failed,
+        then the exception, then a fixed sentence.
+
+        Args:
+            exc (Exception | None): The exception raised for the file, if any.
+            known_paths (Iterable[str | None]): Paths of the order to shorten to file names.
+
+        Returns:
+            str: One short line.
+        """
+        if self._errs_file and not self.imported:
+            errs_reason = import_error_reason(self._errs_file)
+            if errs_reason:
+                return (f"{short_failure_reason(errs_reason, known_paths)} "
+                        f"(see {os.path.basename(self._errs_file)})")
+            self.logger.debug(f"No reason found in {self._errs_file}; using the exception")
+        if exc is not None:
+            return short_failure_reason(exception_reason(exc), known_paths)
+        return NO_REASON_RECORDED
+
+    def append_description(self, detail=None):
+        """
+        Add a line to the order's description, below what is there.
+
+        A line counting the files left out of the description stays last.
+
+        Args:
+            detail (str | None): The line to add; None only refreshes the count line.
+        """
+        lines = [line for line in (self.data_package.get('Description') or '').splitlines()
+                 if not OMITTED_FAILURES_LINE.match(line)]
+        if detail:
+            lines.append(detail)
+        if self._omitted_failures:
+            lines.append(f"{self._omitted_failures} more files failed; see the importer log.")
+        self.data_package['Description'] = "\n".join(lines)
+
+    def record_unregistered_failure(self, file_path, upload_target, screen_id, reason):
+        """
+        Add the line of a file that registered nothing to the description.
+
+        Only the first MAX_FILE_FAILURE_LINES such files get a line; the others
+        are counted, so the text stays bounded.
+        """
+        if self._unregistered_failures >= MAX_FILE_FAILURE_LINES:
+            self._omitted_failures += 1
+            self.logger.debug(f"Description is full; counting the failure of {file_path} only")
+            self.append_description()
+            return
+        self._unregistered_failures += 1
+        self.append_description(
+            f"Import failed for {file_path} targeting "
+            f"{'Screen' if screen_id else 'Dataset'} {upload_target}. "
+            f"Reconcile any registered objects before retrying: {reason}"
+        )
+
     def upload_files(self, conn, file_paths, dataset_id=None, screen_id=None, local_paths=None):
         uuid = self.data_package.get('UUID')
         if dataset_id and screen_id:
@@ -1141,6 +1298,8 @@ class DataPackageImporter:
             is_zarr = False
             image_ids = None
             registered_ids = []
+            local_path = None
+            self._errs_file = None
             object_type = "Plate" if screen_id else "Image"
             try:
                 if pre_processing:  # pre-processing
@@ -1330,6 +1489,9 @@ class DataPackageImporter:
                 else:
                     self.logger.error(
                         f"Upload rejected by OMERO for file {file_path}.")
+                    self.record_unregistered_failure(
+                        file_path, upload_target, screen_id,
+                        self.failure_reason(None, (file_path, local_path)))
                     failed_uploads.append(
                         (file_path, upload_target, os.path.basename(file_path), None))
             except Exception as e:
@@ -1347,28 +1509,18 @@ class DataPackageImporter:
                         self._registered_objects.append(
                             f"{object_type} IDs: {registered_ids} ({file_path})"
                         )
+                reason = self.failure_reason(e, (file_path, local_path))
                 if registered_ids:
                     # The failed ingestion event persists these exact IDs. Never
                     # retry registration to repair post-registration metadata.
-                    detail = (
+                    self.append_description(
                         f"Post-registration processing failed for {file_path}; "
                         f"registered {object_type} IDs: {registered_ids}. "
-                        f"Repair these objects; do not reimport. Error: {e}"
-                    )
-                    previous = self.data_package.get('Description')
-                    self.data_package['Description'] = (
-                        f"{previous}\n{detail}" if previous else detail
+                        f"Repair these objects; do not reimport. Error: {reason}"
                     )
                 else:
-                    detail = (
-                        f"Import failed for {file_path} targeting "
-                        f"{'Screen' if screen_id else 'Dataset'} {upload_target}. "
-                        f"Reconcile any registered objects before retrying: {e}"
-                    )
-                    previous = self.data_package.get('Description')
-                    self.data_package['Description'] = (
-                        f"{previous}\n{detail}" if previous else detail
-                    )
+                    self.record_unregistered_failure(
+                        file_path, upload_target, screen_id, reason)
                 failed_uploads.append(
                     (file_path, upload_target, os.path.basename(file_path),
                      max(registered_ids) if registered_ids else None))
