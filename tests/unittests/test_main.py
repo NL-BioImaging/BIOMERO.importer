@@ -204,3 +204,64 @@ def test_sigterm_during_startup_exits_cleanly(mock_config):
 
     assert stopped.value.code == 0
     initialize.assert_not_called()
+
+
+# --- #88: bounded stop and step lines -------------------------------------
+
+def _poller(poll_interval=60):
+    from biomero_importer.main import DatabasePoller
+    with patch('biomero_importer.main.get_ingest_tracker'), \
+         patch('biomero_importer.main.Base'), \
+         patch('biomero_importer.main.finalize_dangling_orders_and_get_last_id',
+               return_value=0):
+        return DatabasePoller({}, MagicMock(), poll_interval=poll_interval)
+
+
+@pytest.mark.parametrize('failing', [False, True])
+def test_poller_stop_does_not_wait_out_the_sleep(failing):
+    import time
+    poller = _poller()
+    session = MagicMock()
+    if failing:  # error backoff would sleep 60 s
+        session.query.side_effect = RuntimeError('boom')
+    poller.ingest_tracker.Session.return_value.__enter__.return_value = session
+    poller.start()
+    time.sleep(0.2)
+    began = time.monotonic()
+    poller.stop()
+    assert time.monotonic() - began < 1
+
+
+def test_poller_submits_nothing_after_stop():
+    poller = _poller()
+    orders = [MagicMock(uuid=f'u{i}', id=i, preprocessing=None)
+              for i in (1, 2)]
+    session = MagicMock()
+    session.query.return_value.filter.return_value.order_by.return_value \
+        .all.return_value = orders
+    poller.ingest_tracker.Session.return_value.__enter__.return_value = session
+    with patch.object(
+            poller, 'process_order',
+            side_effect=lambda d: poller.shutdown_event.set()) as process:
+        poller.poll_database()
+    process.assert_called_once()
+    assert poller.last_max_id == 1  # order 2 stays Pending for the restart
+
+
+def test_run_application_logs_shutdown_steps(
+        mock_config, mock_groups_info, mock_database_poller, caplog):
+    import logging
+    mock_database_poller.unfinished_imports.return_value = 2
+    with patch('biomero_importer.main.signal.signal'), \
+         patch('biomero_importer.main.time.sleep',
+               side_effect=Exception("Stop loop")), \
+         caplog.at_level(logging.INFO, logger='biomero_importer.main'):
+        from biomero_importer.main import run_application
+        with pytest.raises(Exception, match="Stop loop"):
+            run_application(mock_config, mock_groups_info, MagicMock())
+    lines = [r.getMessage() for r in caplog.records]
+    steps = ["Polling stopped", "Waiting for 2 running import(s)",
+             "Running imports finished", "Shutdown complete. Total runtime"]
+    positions = [next(i for i, m in enumerate(lines) if m.startswith(s))
+                 for s in steps]
+    assert positions == sorted(positions)

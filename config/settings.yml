@@ -33,6 +33,8 @@ skip_upgrade: true
 ttl_for_user_conn: 60000
 # Register OME-Zarr in place with omero-cli-zarr (zarr-import extra) - requires omero-zarr-pixel-buffer
 use_register_zarr: true
+# Hours a queued order may wait and still be imported after a restart
+resume_pending_max_age_hours: 24
 # Annotation namespace for OMERO metadata (default: "biomero.import")
 # Can be customized to maintain compatibility with existing systems
 annotation_namespace: "biomero.import"

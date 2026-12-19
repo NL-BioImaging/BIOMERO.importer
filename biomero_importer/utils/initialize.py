@@ -3,6 +3,7 @@
 import yaml
 import json
 import logging
+import os
 import time
 from pathlib import Path
 from .ingest_tracker import initialize_ingest_tracker
@@ -12,8 +13,36 @@ from sqlalchemy import func
 from .ingest_tracker import (
     STAGE_NEW_ORDER,
     STAGE_INGEST_FAILED,
-    STAGE_IMPORTED
+    STAGE_IMPORTED,
+    STAGE_INGEST_STARTED,
+    STAGE_PREPROCESSING
 )
+
+ENV_RESUME_MAX_AGE = "RESUME_PENDING_MAX_AGE_HOURS"
+DEFAULT_RESUME_MAX_AGE_HOURS = 24.0
+
+
+def resume_pending_max_age_hours(config: dict) -> float:
+    """Hours a queued order may wait and still be resumed after a restart.
+
+    The ``RESUME_PENDING_MAX_AGE_HOURS`` environment variable overrides
+    ``resume_pending_max_age_hours`` in the config file; the default is 24.
+    An invalid value logs a warning and keeps the default.
+    """
+    raw = os.getenv(ENV_RESUME_MAX_AGE) or config.get(
+        "resume_pending_max_age_hours")
+    if raw is None:
+        return DEFAULT_RESUME_MAX_AGE_HOURS
+    try:
+        hours = float(raw)
+        if hours >= 0:
+            return hours
+    except (TypeError, ValueError):
+        pass
+    logging.getLogger(__name__).warning(
+        "Invalid resume_pending_max_age_hours %r; using %s",
+        raw, DEFAULT_RESUME_MAX_AGE_HOURS)
+    return DEFAULT_RESUME_MAX_AGE_HOURS
 
 
 def load_settings(file_path: str) -> dict:
@@ -82,76 +111,86 @@ def initialize_system(config: dict) -> None:
         raise
 
 
-def finalize_dangling_orders_and_get_last_id(ingest_tracker, IngestionTracking, days=1):
+def finalize_dangling_orders_and_get_last_id(
+        ingest_tracker, IngestionTracking, days=1, resume_max_age_hours=24.0):
     """
-    Finalizes any dangling import orders that were left unfinished during a previous run.
+    Fail the orders a previous run interrupted and return the poller watermark.
 
-    This function performs the following steps atomically:
-      1. Identifies all unique UUIDs for orders logged as STAGE_NEW_ORDER (i.e. "Import Pending")
-         within the last `days` days that do NOT have a corresponding completion entry 
-         (either STAGE_IMPORTED or STAGE_INGEST_FAILED).
-      2. For each such dangling order, retrieves a representative record and creates a new 
-         IngestionTracking entry that copies the original order's data but with the stage set to 
-         STAGE_INGEST_FAILED and a fresh timestamp.
-      3. Commits all new entries to the database in one transaction, ensuring no modifications 
-         are made to existing records.
-      4. Retrieves and returns the highest ID from the IngestionTracking table after processing.
+    Looks at orders logged as STAGE_NEW_ORDER within the last `days` days that
+    have no completion entry (STAGE_IMPORTED or STAGE_INGEST_FAILED):
 
-    This approach adheres to an event-sourcing model by always appending new entries rather than
-    editing pre-existing ones.
+      * Orders that had started (a STAGE_INGEST_STARTED or STAGE_PREPROCESSING
+        entry) were interrupted: a STAGE_INGEST_FAILED entry with the reason
+        is appended.
+      * Never-started orders queued longer than `resume_max_age_hours` are
+        failed likewise, telling the user to submit again.
+      * Younger never-started orders are left alone and resumed: the returned
+        watermark is the id of the oldest one minus 1, so the poller picks
+        them up. The poller starts orders in id order, so every pending entry
+        above that id was never started either.
 
-    :param ingest_tracker: Global IngestTracker instance that provides a Session.
-    :param IngestionTracking: The SQLAlchemy model for ingestion tracking.
-    :param STAGE_NEW_ORDER: Constant representing an order in the "Import Pending" stage.
-    :param STAGE_IMPORTED: Constant representing a successfully imported order.
-    :param STAGE_INGEST_FAILED: Constant representing a failed import.
-    :param days: Look-back period in days for considering orders as dangling (default is 1).
-    :return: The highest ID in the IngestionTracking table after processing, or 0 if no entries exist.
+    Existing records are never edited; entries are only appended.
+
+    :return: The watermark: the id before the oldest resumed order, else the
+        highest id in the table (0 if empty).
     """
-    cutoff_time = datetime.now() - timedelta(days=days)
+    now = datetime.now()
+    cutoff_time = now - timedelta(days=days)
+    fresh_time = now - timedelta(hours=resume_max_age_hours)
     Session = ingest_tracker.Session
+    logger = logging.getLogger(__name__)
     with Session() as session:
-        # Subquery: get all UUIDs that already have a completion record (imported or failed)
-        processed_subq = session.query(IngestionTracking.uuid).filter(
+        processed = session.query(IngestionTracking.uuid).filter(
             IngestionTracking.stage.in_([STAGE_IMPORTED, STAGE_INGEST_FAILED])
         ).distinct().subquery()
-
-        # Identify dangling orders: those with a STAGE_NEW_ORDER entry (within the cutoff) lacking a completion record
-        dangling_uuids = session.query(IngestionTracking.uuid).filter(
+        started = {u for (u,) in session.query(IngestionTracking.uuid).filter(
+            IngestionTracking.stage.in_(
+                [STAGE_INGEST_STARTED, STAGE_PREPROCESSING]))}
+        dangling = session.query(IngestionTracking).filter(
             IngestionTracking.stage == STAGE_NEW_ORDER,
             IngestionTracking.timestamp >= cutoff_time,
-            ~IngestionTracking.uuid.in_(processed_subq)
-        ).distinct().all()
+            ~IngestionTracking.uuid.in_(processed)
+        ).order_by(IngestionTracking.id.asc()).all()
+        fresh_ids = {i for (i,) in session.query(IngestionTracking.id).filter(
+            IngestionTracking.stage == STAGE_NEW_ORDER,
+            IngestionTracking.timestamp >= fresh_time)}
 
-        # For each dangling order, create a new failed entry without modifying existing records
-        for (order_uuid,) in dangling_uuids:
-            original_order = session.query(IngestionTracking).filter(
-                IngestionTracking.uuid == order_uuid,
-                IngestionTracking.stage == STAGE_NEW_ORDER
-            ).order_by(IngestionTracking.timestamp.asc()).first()
+        resumed_ids = []
+        failed = 0
+        for order in dangling:
+            if order.uuid in started:
+                reason = ("The importer stopped during this import. "
+                          "Submit the order again.")
+            elif order.id in fresh_ids:
+                resumed_ids.append(order.id)
+                continue
+            else:
+                reason = (f"The order waited longer than "
+                          f"{resume_max_age_hours:g} hours in the queue while "
+                          "the importer was not running. Submit it again.")
+            session.add(IngestionTracking(
+                uuid=order.uuid,
+                stage=STAGE_INGEST_FAILED,
+                timestamp=datetime.now(),
+                group_name=order.group_name,
+                user_name=order.user_name,
+                destination_id=order.destination_id,
+                destination_type=order.destination_type,
+                files=order.files,
+                file_names=order.file_names,
+                import_options=order.import_options,
+                description=reason,
+            ))
+            failed += 1
+        logger.info("Startup recovery: %d interrupted or expired order(s) "
+                    "failed, %d queued order(s) resumed",
+                    failed, len(resumed_ids))
 
-            if original_order:
-                new_failed_entry = IngestionTracking(
-                    uuid=original_order.uuid,
-                    stage=STAGE_INGEST_FAILED,
-                    timestamp=datetime.now(),  # New timestamp for the failed entry
-                    group_name=original_order.group_name,
-                    user_name=original_order.user_name,
-                    destination_id=original_order.destination_id,
-                    destination_type=original_order.destination_type,
-                    files=original_order.files,
-                    file_names=original_order.file_names,
-                    import_options=original_order.import_options,
-                    # Include additional fields if necessary
-                )
-                session.add(new_failed_entry)
-
-        # Retrieve and return the highest ID from the table
-        last_max_id = session.query(func.max(IngestionTracking.id)).scalar()
-
-        # Commit all new failed entries atomically
+        if resumed_ids:
+            last_max_id = min(resumed_ids) - 1
+        else:
+            last_max_id = session.query(func.max(IngestionTracking.id)).scalar()
         session.commit()
-
         return last_max_id if last_max_id is not None else 0
 
 
