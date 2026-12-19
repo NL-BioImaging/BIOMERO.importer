@@ -356,6 +356,7 @@ class DatabasePoller:
             future = self.executor.submit(
                 ingestion_process.import_data_package)
             future.add_done_callback(self.create_order_callback(uuid_val))
+            self.futures = [f for f in self.futures if not f.done()]
             self.futures.append(future)
         except Exception as e:
             err = f"Error processing order {order_dict.get('UUID')}: {e}"

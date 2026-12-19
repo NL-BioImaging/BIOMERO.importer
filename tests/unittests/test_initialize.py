@@ -1,5 +1,5 @@
 """Startup recovery: which orders are failed and which are resumed (#88)."""
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -22,12 +22,15 @@ def tracker(tmp_path):
     t.dispose()
 
 
-def add(tracker, uuid, stage, age_hours=0):
+def add(tracker, uuid, stage, age_hours=None):
+    """Add a row; without age_hours the database sets the timestamp."""
+    stamp = (datetime.now(timezone.utc) - timedelta(hours=age_hours)
+             if age_hours is not None else None)
     with tracker.Session() as s:
         row = IngestionTracking(
             uuid=uuid, stage=stage, group_name='g', user_name='u',
             destination_id='1', destination_type='Dataset', _files='[]',
-            timestamp=datetime.now() - timedelta(hours=age_hours))
+            **({'timestamp': stamp} if stamp else {}))
         s.add(row)
         s.commit()
         return row.id
@@ -49,10 +52,10 @@ def test_queued_order_is_resumed(tracker):
 def test_started_order_is_failed_with_reason(tracker, stage):
     add(tracker, 'a', STAGE_NEW_ORDER)
     last = add(tracker, 'a', stage)
-    assert finalize(tracker, IngestionTracking, days=10) >= last
+    assert finalize(tracker, IngestionTracking, days=10) == last + 1
     stages = rows(tracker, 'a')
     assert stages[-1][0] == STAGE_INGEST_FAILED
-    assert 'stopped during' in stages[-1][1]
+    assert 'stopped before' in stages[-1][1]
 
 
 def test_finished_orders_are_untouched(tracker):
@@ -94,7 +97,7 @@ def test_mixed_history_resumes_only_never_started(tracker):
 
 def test_order_older_than_lookback_is_left_alone(tracker):
     old = add(tracker, 'old', STAGE_NEW_ORDER, age_hours=24 * 11)
-    assert finalize(tracker, IngestionTracking, days=10) >= old
+    assert finalize(tracker, IngestionTracking, days=10) == old
     assert rows(tracker, 'old') == [(STAGE_NEW_ORDER, None)]
 
 
@@ -107,4 +110,6 @@ def test_setting_reads_env_then_config_then_default(monkeypatch):
     assert resume_pending_max_age_hours(
         {'resume_pending_max_age_hours': 6}) == 2.5
     monkeypatch.setenv('RESUME_PENDING_MAX_AGE_HOURS', 'soon')
+    assert resume_pending_max_age_hours({}) == 24
+    monkeypatch.setenv('RESUME_PENDING_MAX_AGE_HOURS', 'inf')
     assert resume_pending_max_age_hours({}) == 24

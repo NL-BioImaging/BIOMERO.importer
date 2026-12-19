@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from .ingest_tracker import initialize_ingest_tracker
 from sqlalchemy.sql import func
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from sqlalchemy import func
 from .ingest_tracker import (
     STAGE_NEW_ORDER,
@@ -35,7 +35,7 @@ def resume_pending_max_age_hours(config: dict) -> float:
         return DEFAULT_RESUME_MAX_AGE_HOURS
     try:
         hours = float(raw)
-        if hours >= 0:
+        if 0 <= hours <= 24 * 365:
             return hours
     except (TypeError, ValueError):
         pass
@@ -134,7 +134,9 @@ def finalize_dangling_orders_and_get_last_id(
     :return: The watermark: the id before the oldest resumed order, else the
         highest id in the table (0 if empty).
     """
-    now = datetime.now()
+    # Timestamps are written by the database (UTC / timestamptz), so compare
+    # against an aware UTC time, not the container's local time.
+    now = datetime.now(timezone.utc)
     cutoff_time = now - timedelta(days=days)
     fresh_time = now - timedelta(hours=resume_max_age_hours)
     Session = ingest_tracker.Session
@@ -145,7 +147,8 @@ def finalize_dangling_orders_and_get_last_id(
         ).distinct().subquery()
         started = {u for (u,) in session.query(IngestionTracking.uuid).filter(
             IngestionTracking.stage.in_(
-                [STAGE_INGEST_STARTED, STAGE_PREPROCESSING]))}
+                [STAGE_INGEST_STARTED, STAGE_PREPROCESSING]),
+            IngestionTracking.timestamp >= cutoff_time)}
         dangling = session.query(IngestionTracking).filter(
             IngestionTracking.stage == STAGE_NEW_ORDER,
             IngestionTracking.timestamp >= cutoff_time,
@@ -157,9 +160,13 @@ def finalize_dangling_orders_and_get_last_id(
 
         resumed_ids = []
         failed = 0
+        seen = set()
         for order in dangling:
+            if order.uuid in seen:
+                continue
+            seen.add(order.uuid)
             if order.uuid in started:
-                reason = ("The importer stopped during this import. "
+                reason = ("The importer stopped before this import finished. "
                           "Submit the order again.")
             elif order.id in fresh_ids:
                 resumed_ids.append(order.id)
@@ -171,7 +178,6 @@ def finalize_dangling_orders_and_get_last_id(
             session.add(IngestionTracking(
                 uuid=order.uuid,
                 stage=STAGE_INGEST_FAILED,
-                timestamp=datetime.now(),
                 group_name=order.group_name,
                 user_name=order.user_name,
                 destination_id=order.destination_id,
