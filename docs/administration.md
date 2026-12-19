@@ -32,6 +32,8 @@ skip_upgrade: false
 skip_all: false
 
 use_register_zarr: true
+# Hours a queued order may wait and still be imported after a restart
+resume_pending_max_age_hours: 24
 
 # Annotation namespace for OMERO metadata (default: "biomero.import")
 # Can be customized to maintain compatibility with existing systems
@@ -71,6 +73,11 @@ The system uses these environment variables:
   [omero-cli-zarr](https://github.com/ome/omero-cli-zarr/blob/v0.9.0/src/omero_zarr/zarr_import.py) and needs the `zarr-import` extra
   (`pip install "biomero-importer[zarr-import]"`, included in the NL-BIOMERO
   importer image) and omero-zarr-pixel-buffer on OMERO.server.
+- `RESUME_PENDING_MAX_AGE_HOURS`: How long a queued order that never started
+  may wait and still be imported after the importer restarts (default 24;
+  overrides `resume_pending_max_age_hours` in the config file; looks back at
+  most 10 days). Older queued orders are marked failed with a message asking
+  the user to submit again.
 - `BIOMERO_SHALLOW_ZARR`: Opt in to the native `biomero.shallow-zarr`
   lifecycle operation (default off; same values as `USE_REGISTER_ZARR`).
   Existing orders are unchanged when false or absent.
@@ -173,7 +180,10 @@ SIGTERM.
 
 Running imports are waited for until Docker's stop timeout (10 seconds by
 default); an import still running then is ended and marked failed on the next
-startup. Check active work before a planned stop, and raise the service's
+startup. The log shows "Polling stopped", "Waiting for N running import(s)
+to finish", "Running imports finished" and, last, "Shutdown complete". Orders
+queued but not yet picked up by the importer stay pending and are imported after the restart.
+Check active work before a planned stop, and raise the service's
 `stop_grace_period` in Docker Compose to give long imports more time.
 
 ### Log Files
@@ -220,7 +230,9 @@ This creates a test upload order and verifies the complete ingestion pipeline.
 
 The system includes comprehensive error handling:
 
-- **Dangling Orders**: Automatically marks stale orders as failed on startup
+- **Dangling Orders**: On startup, orders that had started but not finished
+  are marked failed with the reason (an order waiting for a free worker counts as started); queued orders that never started are
+  resumed, or failed when older than `RESUME_PENDING_MAX_AGE_HOURS`
 - **Retry Logic**: Database operations include retry mechanisms
 - **Detailed Logging**: All operations are logged with appropriate detail levels
 - **Failed Imports**: A failed order's description holds one short reason per failed file, in the reader's own words and without stack traces. After 20 files, the others are only counted. The full error is in `logs/cli.<UUID>_<n>.errs` and the importer log (`app.logs`).

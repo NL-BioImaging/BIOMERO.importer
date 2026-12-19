@@ -13,7 +13,7 @@ from threading import Event, Thread
 from collections import UserDict
 
 # Local module imports
-from .utils.initialize import finalize_dangling_orders_and_get_last_id, initialize_system, test_omero_connection
+from .utils.initialize import finalize_dangling_orders_and_get_last_id, resume_pending_max_age_hours, initialize_system, test_omero_connection
 from .utils.upload_order_manager import UploadOrderManager
 from .utils.importer import DataPackageImporter, exception_reason, use_register_zarr
 from .utils.ingest_tracker import (
@@ -213,6 +213,7 @@ class DatabasePoller:
         self.logger = logging.getLogger(f"{__name__}.db_poller")
         # Maintain a set of processed order UUIDs to avoid reprocessing.
         self.processed_uuids = set()
+        self.futures = []  # submitted imports, to report them on shutdown
 
         self.ingest_tracker = get_ingest_tracker()  # global instance
         self.IngestionTracking = IngestionTracking
@@ -233,7 +234,8 @@ class DatabasePoller:
 
         # Setup for new orders
         self.last_max_id = finalize_dangling_orders_and_get_last_id(
-            self.ingest_tracker, self.IngestionTracking, days=10)
+            self.ingest_tracker, self.IngestionTracking, days=10,
+            resume_max_age_hours=resume_pending_max_age_hours(config))
 
     def start(self):
         """Start the polling thread."""
@@ -244,6 +246,11 @@ class DatabasePoller:
         """Stop the polling thread."""
         self.shutdown_event.set()
         self.poller_thread.join()
+
+    def unfinished_imports(self) -> int:
+        """Number of submitted imports that have not finished."""
+        self.futures = [f for f in self.futures if not f.done()]
+        return len(self.futures)
 
     def poll_database(self) -> None:
         """
@@ -266,6 +273,8 @@ class DatabasePoller:
                     consecutive_failures = 0
                     
                     for order in new_orders:
+                        if self.shutdown_event.is_set():
+                            break  # stays Pending and resumes after restart
                         if order.uuid in self.processed_uuids:
                             continue  # Skip if this order has been processed already
                         self.last_max_id = max(self.last_max_id, order.id)
@@ -319,9 +328,9 @@ class DatabasePoller:
             # Use exponential backoff for repeated failures
             if consecutive_failures > 0:
                 sleep_time = min(self.poll_interval * (2 ** min(consecutive_failures - 1, 5)), 60)
-                time.sleep(sleep_time)
+                self.shutdown_event.wait(sleep_time)
             else:
-                time.sleep(self.poll_interval)
+                self.shutdown_event.wait(self.poll_interval)
 
     def process_order(self, order_dict) -> None:
         """
@@ -347,6 +356,8 @@ class DatabasePoller:
             future = self.executor.submit(
                 ingestion_process.import_data_package)
             future.add_done_callback(self.create_order_callback(uuid_val))
+            self.futures = [f for f in self.futures if not f.done()]
+            self.futures.append(future)
         except Exception as e:
             err = f"Error processing order {order_dict.get('UUID')}: {exception_reason(e)}"
             self.logger.error(err, exc_info=True)
@@ -399,10 +410,14 @@ def run_application(config: dict, groups_info, executor) -> None:
         logger.info("Initiating shutdown sequence...")
         log_flag(logger, 'end')
         db_poller.stop()
+        logger.info("Polling stopped")
+        logger.info(f"Waiting for {db_poller.unfinished_imports()} "
+                    "running import(s) to finish")
         executor.shutdown(wait=True)
+        logger.info("Running imports finished")
         end_time = datetime.datetime.now()
         logger.info(
-            f"Program completed. Total runtime: {end_time - start_time}")
+            f"Shutdown complete. Total runtime: {end_time - start_time}")
 
 
 def exit_during_startup(signum, frame):
