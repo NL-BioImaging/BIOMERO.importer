@@ -261,16 +261,21 @@ def measure_store(path: Union[str, Path]) -> StoreSize:
     return StoreSize(files=files, bytes=total_bytes)
 
 
-# msvcrt.locking reports a lock held by another process as EACCES (a
-# PermissionError) or EDEADLK; flock reports it as BlockingIOError.
-_WINDOWS_LOCK_BUSY_ERRNOS = (errno.EACCES, errno.EDEADLK)
+# A lock held by another process surfaces as BlockingIOError (flock on a
+# local filesystem) or as EACCES/EDEADLK (SMB mounts, msvcrt.locking).
+_LOCK_BUSY_ERRNOS = (errno.EACCES, errno.EDEADLK)
 
 
 def _is_lock_busy(error: OSError) -> bool:
-    """Return whether a failed lock attempt means another process holds it."""
+    """Return whether a failed lock attempt means another process holds it.
+
+    CPython sets ``filename`` for errors from ``open`` and not for ``flock``
+    or ``msvcrt.locking``, so an EACCES without a filename is a lock denial,
+    while one from opening the lock file is a real permission problem.
+    """
     if isinstance(error, BlockingIOError):
         return True
-    return os.name == "nt" and error.errno in _WINDOWS_LOCK_BUSY_ERRNOS
+    return error.filename is None and error.errno in _LOCK_BUSY_ERRNOS
 
 
 class CanonicalStore:
@@ -354,7 +359,8 @@ class CanonicalStore:
             Path: The canonical destination to create.
 
         Raises:
-            CanonicalCreationLocked: If another process holds the lock.
+            CanonicalCreationLocked: If another process holds the lock (a
+                lock denial counts as busy, with its errno in the message).
             CanonicalCreationLockUnavailable: If the lock cannot be taken for
                 another reason (permissions, unsupported file locks).
         """
@@ -370,11 +376,14 @@ class CanonicalStore:
             lock_stack.enter_context(locked(destination))
         except OSError as exc:
             if _is_lock_busy(exc):
+                busy = (f"errno {exc.errno} "
+                        f"({errno.errorcode.get(exc.errno, '?')})")
                 logger.debug(
-                    f"Canonical creation lock for {destination} is busy")
+                    f"Canonical creation lock for {destination} is busy, "
+                    f"{busy}")
                 raise CanonicalCreationLocked(
                     f"Canonical creation is already locked by another "
-                    f"process, not waiting: {destination}"
+                    f"process, {busy}, not waiting: {destination}"
                 ) from exc
             raise CanonicalCreationLockUnavailable(
                 f"Cannot take the canonical creation lock for "

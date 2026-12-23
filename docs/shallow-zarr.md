@@ -199,7 +199,10 @@ leaves a lock that blocks later creation. The lock file stays behind empty and
 is safe to delete. The lock is taken where the canonical Zarr is created: in
 the OMERO script worker container (biomero-scripts call `commit`), so the
 worker needs the same shared mount. A second process that finds the lock busy
-does not wait: it fails with `CanonicalCreationLocked`. If the lock cannot be
+does not wait: it fails with `CanonicalCreationLocked`. SMB mounts report a
+held lock as `EACCES`, which counts as busy and is logged with its errno; if
+every run reports busy with `EACCES`, check for a permission denial (SELinux,
+AppArmor, share access) instead of a competing process. If the lock cannot be
 taken at all (read-only mount, or a mount without file lock support such as NFS
 without lockd or SMB with `nobrl`) it fails with
 `CanonicalCreationLockUnavailable`, with the errno in the message. Older
