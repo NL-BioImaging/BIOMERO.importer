@@ -974,7 +974,8 @@ def test_creation_lock_denied_by_the_kernel_is_reported_as_busy(
     monkeypatch.setattr(canonical_store, "locked", fail)
 
     with pytest.raises(CanonicalCreationLocked,
-                       match=f"errno {error.errno}"):
+                       match=(f"errno {error.errno} "
+                              f"\\({errno.errorcode[error.errno]}\\)")):
         with CanonicalStore(tmp_path).creation_lock(source_record):
             pytest.fail("lock should not be acquired")
 
