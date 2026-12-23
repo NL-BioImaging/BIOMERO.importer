@@ -962,6 +962,37 @@ def test_creation_lock_failure_that_is_not_busy_is_not_reported_as_busy(
     assert not isinstance(excinfo.value, CanonicalCreationLocked)
 
 
+@pytest.mark.parametrize("error", [
+    OSError(errno.EACCES, "Permission denied"),  # SMB, from flock
+    BlockingIOError(errno.EAGAIN, "try again"),
+])
+def test_creation_lock_denied_by_the_kernel_is_reported_as_busy(
+        tmp_path, source_record, monkeypatch, error):
+    def fail(destination):
+        raise error
+
+    monkeypatch.setattr(canonical_store, "locked", fail)
+
+    with pytest.raises(CanonicalCreationLocked,
+                       match=(f"errno {error.errno} "
+                              f"\\({errno.errorcode[error.errno]}\\)")):
+        with CanonicalStore(tmp_path).creation_lock(source_record):
+            pytest.fail("lock should not be acquired")
+
+
+def test_eacces_from_opening_the_lock_file_is_not_reported_as_busy(
+        tmp_path, source_record, monkeypatch):
+    def fail(destination):
+        raise PermissionError(errno.EACCES, "Permission denied",
+                              str(destination))
+
+    monkeypatch.setattr(canonical_store, "locked", fail)
+
+    with pytest.raises(canonical_store.CanonicalCreationLockUnavailable):
+        with CanonicalStore(tmp_path).creation_lock(source_record):
+            pytest.fail("lock should not be acquired")
+
+
 def test_oserror_in_the_body_is_not_taken_for_a_lock_failure(
         tmp_path, source_record):
     with pytest.raises(OSError, match="body failed") as excinfo:
