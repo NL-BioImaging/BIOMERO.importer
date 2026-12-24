@@ -17,6 +17,16 @@ period. The container and copied probe files are removed afterwards. This
 isolates entrypoint forwarding from application/database startup; it does not
 test draining active imports. CI builds the full image and runs this test.
 
+## OMERO.server download
+
+The image downloads `OMERO.server-5.6.16-ice36.zip` for its Java client libraries.
+The build tries the GitHub release first and `downloads.openmicroscopy.org`
+second (build arg `OMERO_SERVER_ZIP_URLS`, space-separated), prints a WARNING for
+each source that fails, and fails if none works. The zip is always checked against
+`OMERO_SERVER_ZIP_SHA256`, whichever source served it. When bumping the OMERO
+version, update the URLs, the checksum (in the release's `SHASUMS` file) and the
+unpacked directory name in the `mv` line together.
+
 ## Database migrations
 
 This project uses Alembic to manage database schema changes for BIOMERO.importer's tables only. Migrations run automatically on container startup (guarded by a Postgres advisory lock) and are isolated via a per-project version table `alembic_version_omeroadi`.

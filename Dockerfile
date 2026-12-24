@@ -153,7 +153,7 @@ RUN chmod +x /auto-importer/biomero_importer/main.py
 # downloads.openmicroscopy.org has been unreachable at times; each failure prints a
 # WARNING and the next source is tried. The zip is always checked against the
 # checksum, whichever source served it. When bumping OMERO, update the URLs and the
-# checksum together (the checksum is in the release's SHASUMS file).
+# checksum together, and the directory name in the mv below (the checksum is in the release's SHASUMS file).
 ARG OMERO_SERVER_ZIP_URLS="https://github.com/ome/openmicroscopy/releases/download/v5.6.16/OMERO.server-5.6.16-ice36.zip https://downloads.openmicroscopy.org/omero/5.6.16/artifacts/OMERO.server-5.6.16-ice36.zip"
 ARG OMERO_SERVER_ZIP_SHA256=d22a63c4d367ac775085370ed3c79710add1c60a46ccbec8f94ecdf8216e6bc4
 RUN set -eu; \
