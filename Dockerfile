@@ -148,13 +148,34 @@ RUN chown -R autoimportuser:autoimportgroup /auto-importer/logs
 # Ensure your application's startup script is executable (already in GIT)
 RUN chmod +x /auto-importer/biomero_importer/main.py
 
-# Download and install OMERO Java client libraries
-RUN mkdir -p /opt/omero/server && \
-    cd /tmp && \
-    wget -q https://downloads.openmicroscopy.org/omero/5.6.16/artifacts/OMERO.server-5.6.16-ice36.zip && \
-    unzip -q OMERO.server-5.6.16-ice36.zip && \
-    mv OMERO.server-5.6.16-ice36 /opt/omero/server/OMERO.server && \
-    rm OMERO.server-5.6.16-ice36.zip && \
+# Download and install OMERO Java client libraries.
+# Sources are tried in order (space-separated): the GitHub release first, because
+# downloads.openmicroscopy.org has been unreachable at times; each failure prints a
+# WARNING and the next source is tried. The zip is always checked against the
+# checksum, whichever source served it. When bumping OMERO, update the URLs and the
+# checksum together (the checksum is in the release's SHASUMS file).
+ARG OMERO_SERVER_ZIP_URLS="https://github.com/ome/openmicroscopy/releases/download/v5.6.16/OMERO.server-5.6.16-ice36.zip https://downloads.openmicroscopy.org/omero/5.6.16/artifacts/OMERO.server-5.6.16-ice36.zip"
+ARG OMERO_SERVER_ZIP_SHA256=d22a63c4d367ac775085370ed3c79710add1c60a46ccbec8f94ecdf8216e6bc4
+RUN set -eu; \
+    mkdir -p /opt/omero/server; \
+    cd /tmp; \
+    got=""; \
+    for url in $OMERO_SERVER_ZIP_URLS; do \
+        if wget -q --tries=2 --connect-timeout=20 --read-timeout=60 -O OMERO.server.zip "$url"; then \
+            got="$url"; break; \
+        fi; \
+        echo "WARNING: could not download OMERO.server from $url; trying the next source." >&2; \
+        rm -f OMERO.server.zip; \
+    done; \
+    if [ -z "$got" ]; then \
+        echo "ERROR: could not download OMERO.server from any source: $OMERO_SERVER_ZIP_URLS" >&2; \
+        exit 1; \
+    fi; \
+    echo "OMERO.server downloaded from $got; checking its checksum." >&2; \
+    echo "$OMERO_SERVER_ZIP_SHA256  OMERO.server.zip" | sha256sum -c -; \
+    unzip -q OMERO.server.zip; \
+    mv OMERO.server-5.6.16-ice36 /opt/omero/server/OMERO.server; \
+    rm OMERO.server.zip; \
     chown -R autoimportuser:autoimportgroup /opt/omero
 
 # Set OMERODIR to point to the server installation (runtime environment)
